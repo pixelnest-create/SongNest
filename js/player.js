@@ -4,6 +4,7 @@
 //   'player:time'    播放进度变了（每秒触发几次）
 //   'player:error'   某首歌无法播放
 import { getAllSongs, getAudio, updateSong } from './db.js';
+import { logEvent } from './play-log.js';
 
 const audio = new Audio();
 audio.preload = 'auto';
@@ -106,6 +107,31 @@ export function play() {
     return;
   }
   applyPendingSeek();
+  audio.play().catch(reportError);
+  checkResumed();
+}
+
+/**
+ * 「继续」之后检查一下：过 1.5 秒进度还没动，就替用户「暂停再播放」一次。
+ * iPhone 锁屏时暂停几秒再按继续，有时 <audio> 说自己在播放，进度却不动、也没声音；
+ * 用户手动暂停再播放一次就好了，所以这里自动做一次（v12）。
+ */
+let resumeCheck = null;
+function checkResumed() {
+  clearTimeout(resumeCheck);
+  const song = currentSong();
+  const startTime = audio.currentTime;
+  resumeCheck = setTimeout(() => {
+    if (currentSong() !== song || audio.paused || loading || audio.src !== objectURL) return;
+    if (audio.currentTime !== startTime) return; // 已经在走了，没问题
+    kick('继续后 1.5 秒进度没动');
+  }, 1500);
+}
+
+/** 暂停再播放一次，让卡住的 <audio> 重新出声 */
+function kick(reason) {
+  logEvent('自动补救：暂停再播放', reason);
+  audio.pause();
   audio.play().catch(reportError);
 }
 
@@ -517,6 +543,7 @@ function startBridge() {
   if (!bridgePrimed || bridgeWanted) return;
   bridgeWanted = true;
   bridgeStartedAt = Date.now();
+  logEvent('静音桥：开始');
   bridge.src = getSilenceURL();
   bridge.play().catch(() => {
     bridgeWanted = false;
@@ -527,6 +554,7 @@ function startBridge() {
 function stopBridge() {
   if (!bridgeWanted) return;
   bridgeWanted = false;
+  logEvent('静音桥：停止');
   emptyBridge();
 }
 
@@ -609,6 +637,18 @@ function reportError(error) {
 
 for (const type of ['play', 'pause', 'emptied', 'seeked']) audio.addEventListener(type, emit);
 
+// 记进「播放记录」，排查锁屏问题用（timeupdate 太频繁，不记）
+const EVENT_NAMES = {
+  play: '开始播放', playing: '真的出声了', pause: '暂停', ended: '一首放完', waiting: '等待数据',
+  stalled: '数据卡住', emptied: '清空', error: '出错',
+};
+for (const [type, name] of Object.entries(EVENT_NAMES)) {
+  audio.addEventListener(type, () => {
+    const what = audio.src === objectURL ? currentSong()?.title ?? '' : '（静音）';
+    logEvent(name, `${audio.currentTime.toFixed(1)}s ${what}`);
+  });
+}
+
 // 一首歌开始播放后，趁空闲提前读好下一首
 audio.addEventListener('playing', () => {
   applyPendingSeek(); // 保险：万一 loadedmetadata 时没跳成功
@@ -638,12 +678,15 @@ bridge.addEventListener('timeupdate', () => {
 audio.addEventListener('play', () => { pausedAt = 0; });
 
 // 看门狗：明明在播放，进度却 3 秒都没动，说明 <audio> 卡死了（iPhone 后台久了偶尔会这样）。
-// 重新装一次这首歌，从卡住的位置接着放。30 秒内最多补救一次，避免反复重来。
+// 一步步补救，每步之间等 3 秒看有没有好：
+//   1. 暂停再播放一次（和用户手动点两下一样）
+//   2. 重新装一次这首歌，从卡住的位置接着放
+//   3. 还不行就老实停下，显示成「暂停」，用户点一下播放就好（不再显示「在播放」却没声音）
 // 只在 App 开在屏幕上时检查：锁屏时按「继续」，iPhone 恢复出声可能要好几秒，
 // 这时重新装歌会被系统拦下，反而彻底没声音
 let lastTime = -1;
 let lastMoveAt = 0;
-let lastRescueAt = 0;
+let rescueStep = 0;
 setInterval(() => {
   if (audio.paused || loading || audio.seeking || !objectURL || audio.src !== objectURL
       || document.visibilityState !== 'visible') {
@@ -652,14 +695,26 @@ setInterval(() => {
   }
   const now = Date.now();
   if (audio.currentTime !== lastTime) {
+    // 一秒内正常往前走了一点，才算真的好了，补救结束
+    // （重新装歌时进度会先跳回 0 再跳回原处，那不算）
+    const step = audio.currentTime - lastTime;
+    if (lastTime >= 0 && step > 0 && step < 2) rescueStep = 0;
     lastTime = audio.currentTime;
     lastMoveAt = now;
     return;
   }
-  if (now - lastMoveAt > 3000 && now - lastRescueAt > 30000) {
-    lastRescueAt = now;
-    console.warn('播放卡住了，重新加载这首歌');
+  if (now - lastMoveAt <= 3000) return;
+  lastMoveAt = now; // 下一步再等 3 秒
+  rescueStep++;
+  if (rescueStep === 1) {
+    kick('看门狗：进度 3 秒没动');
+  } else if (rescueStep === 2) {
+    logEvent('自动补救：重新装这首歌');
     reloadAt(pendingSeek ?? audio.currentTime);
+  } else {
+    logEvent('自动补救失败，改为暂停');
+    rescueStep = 0;
+    audio.pause();
   }
 }, 1000);
 

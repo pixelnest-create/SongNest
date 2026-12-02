@@ -203,3 +203,17 @@ export async function pickSongs({ title, songs }) {
   });
   return result === 'ok' ? picked : [];
 }
+
+/** 显示一大段只读文字，方便用户手动全选复制（自动复制失败时用） */
+export async function textDialog({ title, message = '', text }) {
+  await open('modal', `
+    <form method="dialog" class="modal-panel">
+      <h2 class="modal-title">${escapeHTML(title)}</h2>
+      ${message ? `<p class="modal-text">${escapeHTML(message)}</p>` : ''}
+      <textarea class="field field-multiline" readonly>${escapeHTML(text)}</textarea>
+      <div class="modal-actions">
+        <button class="btn btn-accent" value="">关闭</button>
+      </div>
+    </form>
+  `);
+}

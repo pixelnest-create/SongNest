@@ -2,6 +2,7 @@
 // 并接收锁屏界面、控制中心、耳机按钮的操作。
 // iPhone 锁屏、控制中心，电脑浏览器的媒体控制面板都会用到这些信息。
 import { getState, isBridging, next, pause, play, prev, seek } from './player.js';
+import { logEvent } from './play-log.js';
 import { toneFor } from './ui.js';
 import { placeholderFill, songColor } from './song-colors.js';
 
@@ -24,7 +25,10 @@ export function setupMediaSession() {
 
   for (const [action, handler] of Object.entries(actions)) {
     try {
-      navigator.mediaSession.setActionHandler(action, handler);
+      navigator.mediaSession.setActionHandler(action, (details) => {
+        logEvent(`锁屏按钮：${action}`, `（按之前：${getState().playing ? '在播放' : '暂停中'}）`);
+        handler(details);
+      });
     } catch {
       // 某些浏览器不支持其中一些按钮，忽略即可
     }

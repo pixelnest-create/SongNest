@@ -3,8 +3,9 @@ import { icon } from '../icons.js';
 import { escapeHTML, formatBytes, toast } from '../ui.js';
 import { getAllPlaylists, getAllSongs, getEverythingForBackup, restoreFromBackup } from '../db.js';
 import { BackupError, backupFileName, buildBackup, parseBackup } from '../backup.js';
-import { confirmDialog } from '../dialogs.js';
+import { confirmDialog, textDialog } from '../dialogs.js';
 import { pickFiles } from '../importer.js';
+import { clearLog, getLogText } from '../play-log.js';
 // 生成好、等待保存的备份文件。
 // 为什么要分两步（先「导出备份」，再「保存备份文件」）：iPhone 只允许在用户点击的那一刻
 // 打开「分享 / 存储到文件」，而生成备份需要先读数据库，等读完那一刻已经过去了。
@@ -48,6 +49,15 @@ export async function renderMore(container) {
     </section>
 
     <section class="card">
+      <h2 class="card-title">播放记录</h2>
+      <p class="card-text">最近的播放、暂停、锁屏按钮等记录，只保存在这台手机上。播放出问题时，可以复制下来发给开发者帮忙排查。</p>
+      <div class="card-actions">
+        <button class="btn btn-soft" data-action="copy-log">${icon('share')}复制播放记录</button>
+        <button class="btn btn-soft" data-action="clear-log">清空</button>
+      </div>
+    </section>
+
+    <section class="card">
       <h2 class="card-title">关于 SongNest</h2>
       <p class="card-text"><strong>隐私：</strong>SongNest 不收集任何信息，没有账号，也不上传任何东西。你的歌曲和歌单只保存在这台设备上，开发者也看不到。</p>
       <p class="card-text card-note"><strong>版权：</strong>SongNest 不提供任何音乐，只播放你自己导入的文件。请只导入你有权使用的音乐。</p>
@@ -62,8 +72,23 @@ export async function renderMore(container) {
       case 'export': await exportBackup(target); break;
       case 'save-backup': saveBackup(); break;
       case 'restore': await restoreBackup(pickFiles({ multiple: false, accept: '' })); break;
+      case 'copy-log': copyLog(); break;
+      case 'clear-log': clearLog(); toast('播放记录已清空'); break;
     }
   };
+}
+
+/** 复制播放记录（必须在点击时直接调用，iPhone 才允许写剪贴板） */
+function copyLog() {
+  const text = getLogText();
+  if (!text) {
+    toast('还没有播放记录');
+    return;
+  }
+  navigator.clipboard.writeText(text)
+    .then(() => toast('已复制，可以粘贴发送了'))
+    // 有的浏览器不允许自动复制：把记录显示出来，让用户自己长按、全选、复制
+    .catch(() => textDialog({ title: '播放记录', message: '长按下面的文字，选「全选」再「拷贝」。', text }));
 }
 
 /** 第一步：生成备份文件 */
