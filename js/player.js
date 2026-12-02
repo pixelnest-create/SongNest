@@ -3,7 +3,7 @@
 //   'player:change'  歌曲、播放/暂停、模式等状态变了（detail 是 getState() 的结果）
 //   'player:time'    播放进度变了（每秒触发几次）
 //   'player:error'   某首歌无法播放
-import { getAudio, getSongsByIds, updateSong } from './db.js';
+import { getAllSongs, getAudio, updateSong } from './db.js';
 
 const audio = new Audio();
 audio.preload = 'auto';
@@ -192,9 +192,6 @@ export function seek(seconds) {
 function writeJSON(key, value) {
   try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* 存不了就算了 */ }
 }
-function readJSON(key) {
-  try { return JSON.parse(localStorage.getItem(key)); } catch { return null; }
-}
 
 /** 记住播放队列和当前歌曲（换歌、切换模式时调用） */
 function saveSession() {
@@ -218,38 +215,42 @@ function savePosition() {
 }
 
 /**
- * 应用启动时调用：恢复上次的播放队列、当前歌曲和进度，但不自动播放
- * （iOS 和浏览器都不允许网页没经过用户点击就出声）。
+ * 应用启动时调用：像网易云那样，把整个歌曲库打乱，切到「随机播放」，装好第一首，然后开始播放。
+ * iPhone 和大多数浏览器不允许网页没经过用户点击就出声，
+ * 被拦下的话，就等用户在页面上随便点一下时再开始（见 startOnFirstTap）。
  */
-export async function restoreSession() {
-  const saved = readJSON(SESSION_KEY);
-  if (!saved?.queueIds?.length || queue.length) return;
+export async function startShuffleAll() {
+  if (queue.length) return;
+  const songs = await getAllSongs();
+  if (!songs.length || queue.length) return; // 歌曲库是空的，或读取期间用户已经点了别的歌
 
-  // 已经被删除的歌会被自动跳过
-  const songs = await getSongsByIds(saved.queueIds);
-  if (!songs.length || queue.length) return; // 读取期间用户已经点了别的歌
-
+  setMode('shuffle', { silent: true });
   queue = songs;
-  const indexOf = new Map(songs.map((s, i) => [s.id, i]));
-  if (mode === 'shuffle' && saved.orderIds) {
-    const restored = saved.orderIds.map((id) => indexOf.get(id)).filter((i) => i !== undefined);
-    const missing = songs.map((_, i) => i).filter((i) => !restored.includes(i));
-    order = [...restored, ...missing];
-  } else {
-    order = songs.map((_, i) => i);
+  order = shuffledIndexes(songs.length);
+  pos = 0;
+  await load(false);
+  if (queue !== songs || pos !== 0 || unlocked) return; // 读取期间用户自己操作过了
+
+  // 先试试能不能直接出声（电脑上有时可以）
+  try {
+    await audio.play();
+  } catch {
+    startOnFirstTap();
   }
-  const current = indexOf.get(saved.currentId);
-  pos = current === undefined ? 0 : order.indexOf(current);
+}
 
-  // 进度：只有当前歌曲没变时才恢复；快放完了就从头开始
-  const position = readJSON(POSITION_KEY);
-  const song = currentSong();
-  let time = position?.id === song.id ? Number(position.time) || 0 : 0;
-  if (song.duration && time > song.duration - 3) time = 0;
-
-  load(false);
-  pendingSeek = time > 0 ? time : null;
-  emit();
+/**
+ * 等用户第一次点页面时开始播放。
+ * 点的是某首歌、播放栏、播放页或输入框，就交给它们自己处理，这里不管
+ */
+function startOnFirstTap() {
+  const handler = (e) => {
+    document.removeEventListener('click', handler, true);
+    if (unlocked) return; // 用户已经自己按过播放了
+    if (e.target.closest?.('[data-action="play"], #player-bar, .now-playing, input, label')) return;
+    play();
+  };
+  document.addEventListener('click', handler, true);
 }
 
 /**
