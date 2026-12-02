@@ -218,8 +218,9 @@ function savePosition() {
  * 应用启动时调用：像网易云那样，把整个歌曲库打乱，切到「随机播放」，装好第一首，然后开始播放。
  * iPhone 和大多数浏览器不允许网页没经过用户点击就出声，
  * 被拦下的话，就等用户在页面上随便点一下时再开始（见 startOnFirstTap）。
+ * onReady：第一首装好后调用（应用用它打开大屏播放页）
  */
-export async function startShuffleAll() {
+export async function startShuffleAll({ onReady } = {}) {
   if (queue.length) return;
   const songs = await getAllSongs();
   if (!songs.length || queue.length) return; // 歌曲库是空的，或读取期间用户已经点了别的歌
@@ -230,6 +231,7 @@ export async function startShuffleAll() {
   pos = 0;
   await load(false);
   if (queue !== songs || pos !== 0 || unlocked) return; // 读取期间用户自己操作过了
+  onReady?.();
 
   // 先试试能不能直接出声（电脑上有时可以）
   try {
@@ -241,13 +243,15 @@ export async function startShuffleAll() {
 
 /**
  * 等用户第一次点页面时开始播放。
- * 点的是某首歌、播放栏、播放页或输入框，就交给它们自己处理，这里不管
+ * 点的是某首歌、播放/上一首/下一首按钮、底部播放栏或输入框，就交给它们自己处理，这里不管。
+ * 点大屏播放页的封面、空白处也会开始播放
  */
+const SELF_HANDLED = '[data-action="play"], [data-action="toggle"], [data-action="prev"], [data-action="next"], #player-bar, input, label';
 function startOnFirstTap() {
   const handler = (e) => {
     document.removeEventListener('click', handler, true);
     if (unlocked) return; // 用户已经自己按过播放了
-    if (e.target.closest?.('[data-action="play"], #player-bar, .now-playing, input, label')) return;
+    if (e.target.closest?.(SELF_HANDLED)) return;
     play();
   };
   document.addEventListener('click', handler, true);

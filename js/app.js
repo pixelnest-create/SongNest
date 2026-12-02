@@ -5,6 +5,7 @@ import { toast } from './ui.js';
 import { mountPlayerBar } from './player-bar.js';
 import { getState, startShuffleAll } from './player.js';
 import { setupMediaSession } from './media-session.js';
+import { openNowPlaying } from './now-playing.js';
 import { renderLibrary } from './views/library.js';
 import { renderPlaylists } from './views/playlists.js';
 import { renderPlaylistDetail } from './views/playlist-detail.js';
@@ -33,7 +34,8 @@ function setActiveTab(name) {
 // ---------- 播放状态 ----------
 mountPlayerBar(document.getElementById('player-bar'));
 setupMediaSession();
-startShuffleAll().catch(console.error); // 打开就从整个歌曲库随机播放
+// 打开就从整个歌曲库随机播放，并直接显示大屏播放页
+startShuffleAll({ onReady: openNowPlaying }).catch(console.error);
 
 /** 在当前页面的列表里高亮正在播放的歌 */
 function markCurrent() {
