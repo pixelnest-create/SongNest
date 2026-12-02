@@ -112,6 +112,7 @@ export function play() {
 /** 暂停 */
 export function pause() {
   if (!currentSong()) return;
+  stopBridge();
   if (loading) {
     wantPlay = false;
     emit();
@@ -132,6 +133,7 @@ export function next(auto = false) {
   if (pos < order.length - 1) {
     pos++;
   } else if (mode === 'order') {
+    stopBridge();
     emit(); // 顺序播放：最后一首放完就停下
     return;
   } else if (mode === 'shuffle') {
@@ -315,6 +317,7 @@ function stopAndClear() {
   loadToken++; // 作废正在进行的加载
   loading = false;
   pendingSeek = null;
+  stopBridge();
   audio.pause();
   audio.removeAttribute('src');
   audio.load();
@@ -462,6 +465,7 @@ async function load(autoplay) {
  * 之后再让它播放别的内容就不会被拦截。
  */
 function unlock() {
+  primeBridge(); // 「静音桥」也要趁这次点击解锁
   if (unlocked) return;
   unlocked = true;
   // 已经装好了一首真正的歌（比如恢复了上次的歌）：接下来对它调用 play() 本身就能解锁，
@@ -472,6 +476,53 @@ function unlock() {
   audio.play().then(() => {
     if (audio.src === silence) audio.pause();
   }).catch(() => {});
+}
+
+// ---------- 静音桥：让换歌时声音不断 ----------
+// iPhone 锁屏或切到别的 App 后，网页只有「正在出声」时才会继续运行。
+// 一首歌放完到下一首响起之间有一个很短的空档，iOS 有时就在这时把网页挂起，
+// 下一首要等打开 App 才会响。
+// 办法：另开一个只放静音的 <audio>，在一首歌快放完时（最后几秒）就开始循环放静音，
+// 等下一首真正响起来再停。这样换歌期间一直「在出声」，iOS 不会挂起网页。
+const bridge = new Audio();
+bridge.loop = true;
+const BRIDGE_LEAD = 4;       // 离一首歌结束还剩几秒时开始
+const BRIDGE_MAX_MS = 30000; // 一首歌放完后，下一首 30 秒还没响就放弃，免得一直放静音费电
+let bridgePrimed = false;    // 已经在用户点击时解锁过
+let bridgeWanted = false;
+let bridgeStartedAt = 0;
+
+/** 在用户点击时调用：播一下再停，这个元素以后就能在后台播放了 */
+function primeBridge() {
+  if (bridgePrimed) return;
+  bridgePrimed = true;
+  bridge.src = getSilenceURL();
+  bridge.play().then(() => {
+    if (!bridgeWanted) bridge.pause();
+  }).catch(() => { bridgePrimed = false; }); // 没成功，下次点击再试
+}
+
+function startBridge() {
+  if (!bridgePrimed || bridgeWanted) return;
+  bridgeWanted = true;
+  bridgeStartedAt = Date.now();
+  bridge.play().catch(() => { bridgeWanted = false; });
+}
+
+function stopBridge() {
+  bridgeWanted = false;
+  if (!bridge.paused) bridge.pause();
+}
+
+/** 播放中定时调用：快放完了就搭桥；用户往回拖了进度，就把桥撤掉 */
+function updateBridge() {
+  if (audio.paused || audio.src !== objectURL || audio.loop || !Number.isFinite(audio.duration)) return;
+  const left = audio.duration - audio.currentTime;
+  if (left < BRIDGE_LEAD) {
+    if (getState().hasNext) startBridge();
+  } else if (left > BRIDGE_LEAD + 2) {
+    stopBridge();
+  }
 }
 
 /** 重新装一次当前这首歌，从第 time 秒开始播放（音频加载好后由 applyPendingSeek 跳过去） */
@@ -536,11 +587,22 @@ for (const type of ['play', 'pause', 'emptied', 'seeked']) audio.addEventListene
 // 一首歌开始播放后，趁空闲提前读好下一首
 audio.addEventListener('playing', () => {
   applyPendingSeek(); // 保险：万一 loadedmetadata 时没跳成功
-  if (audio.src === objectURL) prefetchNext();
+  if (audio.src === objectURL) {
+    stopBridge(); // 下一首已经响了，不用再垫静音
+    prefetchNext();
+  }
 });
 
 audio.addEventListener('pause', () => {
-  if (audio.src === objectURL) pausedAt = Date.now();
+  if (audio.src !== objectURL) return;
+  pausedAt = Date.now();
+  // 不是「放完了」也不是「正在换歌」，而是被暂停了（用户按了暂停、来电话等）：静音桥也停下
+  if (!audio.ended && !loading) stopBridge();
+});
+
+// 静音桥自己在循环播放时也会定时触发，用来兜底：下一首一直没响起来，就别一直放静音了
+bridge.addEventListener('timeupdate', () => {
+  if (bridgeWanted && audio.paused && !loading && Date.now() - bridgeStartedAt > BRIDGE_MAX_MS) stopBridge();
 });
 audio.addEventListener('play', () => { pausedAt = 0; });
 
@@ -574,6 +636,7 @@ audio.addEventListener('timeupdate', () => {
   applyPendingSeek();
   window.dispatchEvent(new CustomEvent('player:time', { detail: getState() }));
   if (!audio.paused && Date.now() - lastPositionSave > 5000) savePosition();
+  updateBridge();
   // 补救：锁屏时 'playing' 事件有时不来，或者上次提前读取失败了，播放中再检查一次。
   // 已经读好时这里几乎不花时间
   if (!audio.paused && !loading && audio.src === objectURL) prefetchNext();
