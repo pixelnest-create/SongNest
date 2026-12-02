@@ -12,8 +12,13 @@ const MIME_BY_EXT = {
   flac: 'audio/flac',
   ogg: 'audio/ogg',
   opus: 'audio/ogg',
+  // 视频：只播放里面的声音（iPhone 拍的视频是 .mov）
+  mov: 'video/quicktime',
+  m4v: 'video/mp4',
 };
-const ACCEPT = 'audio/*,.mp3,.m4a,.aac,.wav,.flac';
+// 带上 video/*，iPhone 才会让你从「相册」里选视频
+const ACCEPT = 'audio/*,video/*,.mp3,.m4a,.aac,.wav,.flac,.mp4,.mov,.m4v';
+const BIG_FILE = 30 * 1024 * 1024; // 超过 30MB 的视频，只读文件头尾的信息，不整个读进内存
 const COVER_SIZE = 300; // 封面缩略图的最长边（像素）
 
 class ImportError extends Error {}
@@ -105,13 +110,15 @@ export function fileKeyOf(file) {
  */
 export async function readAudioFile(file) {
   const mimeType = mimeOf(file);
-  if (!mimeType || !document.createElement('audio').canPlayType(mimeType)) {
+  const tester = document.createElement(mimeType?.startsWith('video/') ? 'video' : 'audio');
+  if (!mimeType || !tester.canPlayType(mimeType)) {
     throw new ImportError('不支持这种格式');
   }
 
-  const buffer = await file.arrayBuffer();
+  const buffer = await metadataBuffer(file);
   const meta = parseMetadata(buffer);
-  const blob = new Blob([buffer], { type: mimeType });
+  // 大文件直接引用原文件，不复制一份到内存里（视频可能很大）
+  const blob = new Blob([file.size <= BIG_FILE ? buffer : file], { type: mimeType });
 
   return {
     blob,
@@ -130,7 +137,36 @@ export async function readAudioFile(file) {
 /** 优先按扩展名判断类型（不同系统给的 file.type 不统一） */
 function mimeOf(file) {
   const ext = file.name.split('.').pop()?.toLowerCase();
-  return MIME_BY_EXT[ext] ?? (file.type.startsWith('audio/') ? file.type : null);
+  return MIME_BY_EXT[ext] ?? (/^(audio|video)\//.test(file.type) ? file.type : null);
+}
+
+/**
+ * 读出用来解析标题、时长等信息的数据。
+ * 小文件整个读；大的 MP4/MOV 视频只读开头的 ftyp 和 moov 两个盒子
+ * （时长和标签都在 moov 里），免得几百 MB 的视频把手机内存撑爆。
+ */
+async function metadataBuffer(file) {
+  if (file.size <= BIG_FILE) return file.arrayBuffer();
+
+  const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  if (String.fromCharCode(...head.subarray(4, 8)) !== 'ftyp') {
+    return file.arrayBuffer(); // 不是 MP4/MOV，只能整个读
+  }
+
+  const parts = [];
+  let pos = 0;
+  while (pos + 8 <= file.size) {
+    const h = new DataView(await file.slice(pos, pos + 16).arrayBuffer());
+    let size = h.getUint32(0);
+    const type = String.fromCharCode(h.getUint8(4), h.getUint8(5), h.getUint8(6), h.getUint8(7));
+    if (size === 1) size = h.getUint32(8) * 2 ** 32 + h.getUint32(12);
+    else if (size === 0) size = file.size - pos;
+    if (size < 8) break;
+    if (type === 'ftyp' || type === 'moov') parts.push(file.slice(pos, pos + size));
+    if (type === 'moov') break;
+    pos += size;
+  }
+  return new Blob(parts).arrayBuffer();
 }
 
 /**
