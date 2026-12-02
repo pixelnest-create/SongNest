@@ -484,6 +484,9 @@ function unlock() {
 // 下一首要等打开 App 才会响。
 // 办法：另开一个只放静音的 <audio>，在一首歌快放完时（最后几秒）就开始循环放静音，
 // 等下一首真正响起来再停。这样换歌期间一直「在出声」，iOS 不会挂起网页。
+// 注意（v11）：iPhone 锁屏界面可能把这个静音播放器当成「正在播放的那个」，
+// 按暂停就没反应。所以平时把它的内容清空（系统就不会选中它），只在换歌那几秒装上静音；
+// 那几秒里锁屏的按钮被它接走了，也会转给真正的播放器（见下面的 'pause' 监听和 isBridging）。
 const bridge = new Audio();
 bridge.loop = true;
 const BRIDGE_LEAD = 4;       // 离一首歌结束还剩几秒时开始
@@ -492,26 +495,48 @@ let bridgePrimed = false;    // 已经在用户点击时解锁过
 let bridgeWanted = false;
 let bridgeStartedAt = 0;
 
+/** 正在用静音桥换歌（锁屏按钮这时可能被系统错当成在控制静音桥） */
+export function isBridging() {
+  return bridgeWanted;
+}
+
 /** 在用户点击时调用：播一下再停，这个元素以后就能在后台播放了 */
 function primeBridge() {
   if (bridgePrimed) return;
   bridgePrimed = true;
   bridge.src = getSilenceURL();
   bridge.play().then(() => {
-    if (!bridgeWanted) bridge.pause();
-  }).catch(() => { bridgePrimed = false; }); // 没成功，下次点击再试
+    if (!bridgeWanted) emptyBridge();
+  }).catch(() => {
+    bridgePrimed = false; // 没成功，下次点击再试
+    emptyBridge();
+  });
 }
 
 function startBridge() {
   if (!bridgePrimed || bridgeWanted) return;
   bridgeWanted = true;
   bridgeStartedAt = Date.now();
-  bridge.play().catch(() => { bridgeWanted = false; });
+  bridge.src = getSilenceURL();
+  bridge.play().catch(() => {
+    bridgeWanted = false;
+    emptyBridge();
+  });
 }
 
 function stopBridge() {
+  if (!bridgeWanted) return;
   bridgeWanted = false;
-  if (!bridge.paused) bridge.pause();
+  emptyBridge();
+}
+
+/** 停下并清空内容：没有内容的播放器，锁屏界面不会把它当成「正在播放的那个」 */
+function emptyBridge() {
+  bridge.pause();
+  if (bridge.hasAttribute('src')) {
+    bridge.removeAttribute('src');
+    bridge.load();
+  }
 }
 
 /** 播放中定时调用：快放完了就搭桥；用户往回拖了进度，就把桥撤掉 */
@@ -601,6 +626,12 @@ audio.addEventListener('pause', () => {
 });
 
 // 静音桥自己在循环播放时也会定时触发，用来兜底：下一首一直没响起来，就别一直放静音了
+// 换歌那几秒，用户在锁屏按了暂停，系统却直接暂停了静音桥（我们自己停它之前会先把 bridgeWanted 设为 false）：
+// 说明用户想暂停，把真正的播放器也暂停
+bridge.addEventListener('pause', () => {
+  if (bridgeWanted) pause();
+});
+
 bridge.addEventListener('timeupdate', () => {
   if (bridgeWanted && audio.paused && !loading && Date.now() - bridgeStartedAt > BRIDGE_MAX_MS) stopBridge();
 });

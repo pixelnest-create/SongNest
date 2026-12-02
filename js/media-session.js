@@ -1,7 +1,7 @@
 // 锁屏控制：通过 Media Session API 告诉系统「正在播放什么」，
 // 并接收锁屏界面、控制中心、耳机按钮的操作。
 // iPhone 锁屏、控制中心，电脑浏览器的媒体控制面板都会用到这些信息。
-import { getState, next, pause, play, prev, seek } from './player.js';
+import { getState, isBridging, next, pause, play, prev, seek } from './player.js';
 import { toneFor } from './ui.js';
 import { placeholderFill, songColor } from './song-colors.js';
 
@@ -9,7 +9,9 @@ const supported = 'mediaSession' in navigator;
 
 /** 系统按钮 → 播放器函数。导出是为了方便测试 */
 export const actions = {
-  play: () => play(),
+  // 换歌那几秒，锁屏界面可能以为「静音桥」才是正在播放的那个、显示成暂停状态，
+  // 这时用户按的「播放」其实是想暂停正在响的歌
+  play: () => (isBridging() && getState().playing ? pause() : play()),
   pause: () => pause(),
   stop: () => pause(),
   previoustrack: () => prev(),
