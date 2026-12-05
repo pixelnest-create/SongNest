@@ -89,6 +89,9 @@ function setup(t, { mode = 'loop' } = {}) {
     reads: [],     // 从数据库读过哪些歌
     logs: [],      // 写进「播放记录」的内容
     gate: null,    // 设成一个 Promise 时，数据库读取要等它
+    dbError: null, // 设成一个错误时，数据库读取会失败
+    errors: [],    // 报告给用户的错误
+    changes: 0,    // 界面刷新了几次
   };
   env.player = createPlayer({
     audio,
@@ -97,10 +100,14 @@ function setup(t, { mode = 'loop' } = {}) {
     getAudio: async (id) => {
       env.reads.push(id);
       if (env.gate) await env.gate;
+      if (env.dbError) throw env.dbError;
       return new Blob([id]);
     },
     updateSong: async () => {},
-    emit: () => {},
+    emit: (type, detail) => {
+      if (type === 'player:error') env.errors.push(detail.error.name);
+      if (type === 'player:change') env.changes++;
+    },
     log: (name, detail = '') => env.logs.push(`${name} ${detail}`.trim()),
     isVisible: () => env.visible,
   });
@@ -377,4 +384,147 @@ test('打开应用随机播放：装歌期间用户自己点了歌，就不再�
   release();
   assert.equal(await pending, 'skipped');
   assert.equal(env.player.getState().song.id, 'c');
+});
+
+// ---------- v15：放久了，iPhone 断开了数据库 ----------
+const LOST = Object.assign(new Error('Connection lost'), { name: 'UnknownError' });
+
+/** 拨时钟，每一步都让排队的 Promise 跑完 */
+async function pass(env, ms) {
+  for (; ms > 0; ms -= 500) {
+    env.tick(500);
+    await flush();
+  }
+}
+
+/** 放第一首，但下一首没能提前读好；然后锁屏放完 */
+async function finishWithDeadDB(env, breakDB) {
+  env.player.playQueue(SONGS, 0);
+  await flush();
+  breakDB();
+  env.audio.ready();
+  await flush();
+  env.visible = false;
+  env.audio.at(198);
+  env.audio.finish();
+  await flush();
+}
+
+test('v15：锁屏换歌时数据库断了，恢复后自动接着放', async (t) => {
+  const env = setup(t);
+  await finishWithDeadDB(env, () => { env.dbError = LOST; });
+  assert.equal(env.audio.paused, false, '重试期间用静音撑着');
+  env.dbError = null;
+  await pass(env, 4000);
+  env.audio.ready();
+  assert.equal(env.player.getState().song.id, 'b');
+  assert.equal(env.player.getState().playing, true);
+  assert.equal(env.audio.loop, false, '放的是歌，不是静音');
+  assert.deepEqual(env.errors, []);
+});
+
+for (const [name, breakDB] of [
+  ['一直报错', (env) => { env.dbError = LOST; }],
+  ['一直没回应', (env) => { env.gate = new Promise(() => {}); }],
+]) {
+  test(`v15：数据库${name}：30 秒后全部停下、提示用户；恢复后按播放就好`, async (t) => {
+    const env = setup(t);
+    await finishWithDeadDB(env, () => breakDB(env));
+    await pass(env, 31_000);
+    assert.equal(env.player.getState().playing, false);
+    assert.equal(env.audio.paused, true, '静音也停了，不再费电');
+    assert.equal(env.player.isBridging(), false);
+    assert.deepEqual(env.errors, ['DatabaseLostError']);
+
+    env.dbError = null;
+    env.gate = null;
+    env.player.play();
+    await flush();
+    env.audio.ready();
+    assert.equal(env.player.getState().song.id, 'b');
+    assert.equal(env.player.getState().playing, true);
+    assert.equal(env.audio.loop, false);
+  });
+}
+
+test('v15：读不出歌时按暂停，静音马上停', async (t) => {
+  const env = setup(t);
+  await finishWithDeadDB(env, () => { env.gate = new Promise(() => {}); });
+  assert.equal(env.audio.paused, false);
+  env.player.pause();
+  assert.equal(env.audio.paused, true);
+  assert.equal(env.player.isBridging(), false);
+});
+
+test('v15：提前读下一首失败时，越隔越久才再试，不会一直读数据库', async (t) => {
+  const env = setup(t);
+  env.player.playQueue(SONGS, 0);
+  await flush();
+  env.dbError = LOST;
+  env.audio.ready();
+  await flush();
+  env.reads.length = 0;
+  for (let i = 1; i <= 240; i++) { // 播放 60 秒，每秒 4 次进度更新
+    env.tick(250);
+    env.audio.at(i / 4);
+    await flush();
+  }
+  assert.ok(env.reads.length >= 3 && env.reads.length <= 8, `读了 ${env.reads.length} 次`);
+  env.dbError = null;
+  await pass(env, 31_000);
+  env.audio.at(95);
+  await flush();
+  const before = env.reads.length;
+  env.audio.finish();
+  await flush();
+  assert.equal(env.reads.length, before, '恢复后提前读好了，换歌不用等');
+});
+
+test('v15：正在放的歌失效了 → 重新读一次，从原来的位置接着放', async (t) => {
+  const env = setup(t);
+  await startPlaying(env);
+  env.visible = false;
+  env.audio.at(80);
+  env.audio.fire('error');
+  await flush();
+  env.audio.ready();
+  assert.equal(env.reads.filter((id) => id === 'a').length, 2);
+  assert.equal(env.audio.currentTime, 80);
+  assert.equal(env.player.getState().playing, true);
+  assert.deepEqual(env.errors, []);
+});
+
+test('v15：文件本身坏了：只重读一次，然后停下报错，不会没完没了', async (t) => {
+  const env = setup(t);
+  env.player.playQueue(SONGS, 0);
+  await flush();
+  env.audio.fire('error');
+  await flush();
+  env.audio.fire('error');
+  await flush();
+  assert.deepEqual(env.reads, ['a', 'a']);
+  assert.equal(env.errors.length, 1);
+  assert.equal(env.player.getState().playing, false);
+});
+
+test('v15：锁屏按继续，暂停再播放也没用 → 重新读这首歌', async (t) => {
+  const env = setup(t);
+  await startPlaying(env);
+  env.audio.at(50);
+  env.player.pause();
+  env.visible = false;
+  env.player.play();
+  await pass(env, 5000);
+  env.audio.ready();
+  assert.equal(env.reads.filter((id) => id === 'a').length, 2);
+  assert.equal(env.audio.currentTime, 50);
+  assert.equal(env.player.getState().playing, true);
+});
+
+test('v15：循环放静音时，界面不跟着一圈圈刷新', async (t) => {
+  const env = setup(t);
+  await finishWithDeadDB(env, () => { env.gate = new Promise(() => {}); });
+  const before = env.changes;
+  for (let i = 0; i < 20; i++) env.audio.fire('seeked');
+  assert.equal(env.changes, before);
 });

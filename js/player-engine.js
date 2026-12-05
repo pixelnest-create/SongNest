@@ -8,7 +8,7 @@
 //   2. 对外接口     —— 播放、暂停、上一首、下一首……
 //   3. 装歌         —— 从数据库读出音频交给 <audio>，以及提前读好下一首
 //   4. 静音桥       —— 锁屏换歌时让声音不断（v10、v11）
-//   5. 自动补救     —— <audio> 卡住时的所有补救办法都集中在这里（v4、v12）
+//   5. 自动补救     —— <audio> 卡住、歌曲失效时的所有补救办法都集中在这里（v4、v12、v15）
 //   6. <audio> 事件 —— 所有监听都在这一段
 import { createQueue } from './play-queue.js';
 
@@ -17,6 +17,10 @@ const RESUME_CHECK_MS = 1500;         // 按「继续」后多久检查进度有
 const STUCK_MS = 3000;                // 看门狗：播放中进度多久没动算卡住
 const BRIDGE_LEAD = 4;                // 离一首歌结束还剩几秒时开始放静音桥
 const BRIDGE_MAX_MS = 30000;          // 一首歌放完后，下一首 30 秒还没响就放弃，免得一直放静音费电
+const LOAD_MAX_MS = 30000;            // 歌曲读不出来时，最多反复试多久
+const RETRY_MIN_MS = 500;             // 每次重试之间等多久：从这里开始，每次翻倍
+const REREAD_GAP = 5;                 // 重新读过的歌，正常放过这么多秒，就算真的好了
+const RETRY_MAX_MS = 30000;           // 提前读下一首失败时，最长隔多久再试
 
 // 记进「播放记录」的 <audio> 事件（timeupdate 太频繁，不记）
 const EVENT_NAMES = {
@@ -52,6 +56,7 @@ export function createPlayer({
   let unlocked = false;  // 用户点过一次，iOS 允许出声了
   let prefetched = null; // 提前读好的下一首：{ id, url }
   let prefetching = null; // 正在提前读的那首的 id（避免重复读）
+  let prefetchFailed = null; // 提前读失败了：{ id, wait, retryAt }，到时间才再试，免得一直读数据库费电
   let silenceURL = null;
 
   /** <audio> 里装的正是当前这首歌（不是静音、不是空的） */
@@ -109,13 +114,18 @@ export function createPlayer({
     unlock();
     if (loading) {
       loading.wantPlay = true; // 新歌还没读完：只记下用户的意思
+      if (!isVisible() && audio.paused) playSilence();
       changed();
+      return;
+    }
+    if (!holdsSong()) { // 上次没读出来（见 giveUp）：重新读一次
+      load(true, pendingSeek);
       return;
     }
     if (!audio.paused) return;
     if (rescueStalePause()) return;
     applyPendingSeek();
-    audio.play().catch(reportError);
+    audio.play().catch(playFailed);
     watchResume();
   }
 
@@ -125,6 +135,7 @@ export function createPlayer({
     stopBridge();
     if (loading) {
       loading.wantPlay = false;
+      audio.pause(); // 可能正用静音撑着，也要停下，不然一直费电
       changed();
       return;
     }
@@ -152,7 +163,7 @@ export function createPlayer({
     // 下一首还是同一首歌（队列里只有一首）：直接从头再放，不用重新从数据库读
     if (queue.current() === before && !loading && holdsSong()) {
       audio.currentTime = 0;
-      audio.play().catch(reportError);
+      audio.play().catch(playFailed);
       return;
     }
     return load(true);
@@ -165,7 +176,7 @@ export function createPlayer({
     if (loading) return; // 新歌还没读完，忽略
     if (getState().currentTime > 3 || queue.length === 1) {
       seek(0);
-      if (audio.paused) audio.play().catch(reportError);
+      if (audio.paused) play();
       return;
     }
     if (!queue.back()) {
@@ -246,22 +257,18 @@ export function createPlayer({
     loading = null; // 作废正在进行的加载
     pendingSeek = null;
     stopBridge();
-    audio.pause();
-    audio.removeAttribute('src');
-    audio.load();
-    if (songURL) URL.revokeObjectURL(songURL);
-    songURL = null;
+    unloadAudio();
     queue.clear();
     changed();
   }
 
   // ================= 3. 装歌 =================
 
-  /** 读取当前歌曲的音频文件，autoplay 为 true 就读完后播放 */
-  async function load(autoplay) {
+  /** 读取当前歌曲的音频文件，autoplay 为 true 就读完后播放。startAt：从第几秒开始 */
+  async function load(autoplay, startAt = null) {
     const job = { wantPlay: autoplay };
     loading = job;
-    pendingSeek = null;
+    pendingSeek = startAt;
     const song = queue.current();
     // 换歌时旧歌立刻停下。但不要打断刚开始的「解锁静音」，那是 iOS 允许播放的关键
     if (holdsSong()) audio.pause();
@@ -277,12 +284,16 @@ export function createPlayer({
       // 没提前读好，要等数据库。锁屏时这段没有声音的空档可能让 iOS 把应用挂起，
       // 所以先在 <audio> 里循环播静音把空档撑住
       if (autoplay && !isVisible()) playSilence();
-      const blob = await getAudio(song.id).catch(() => null);
+      let blob;
+      try {
+        blob = await readWithRetry(song.id, () => loading !== job);
+      } catch (err) {
+        if (loading === job) giveUp(Object.assign(new Error('数据库连不上'), { name: 'DatabaseLostError', cause: err }));
+        return;
+      }
       if (loading !== job) return; // 读取期间用户又换了歌，放弃这次
       if (!blob) {
-        loading = null;
-        if (audio.src === silenceURL) audio.pause();
-        reportError(new Error('找不到音频文件'));
+        giveUp(new Error('找不到音频文件'));
         return;
       }
       url = URL.createObjectURL(blob);
@@ -294,24 +305,64 @@ export function createPlayer({
     audio.src = songURL;
     audio.loop = queue.mode === 'one';
 
-    if (job.wantPlay) {
-      try {
-        await audio.play();
-      } catch (err) {
-        // AbortError 表示还没开始播就被换歌打断了，属于正常情况
-        if (err.name !== 'AbortError') reportError(err);
-      }
-    }
+    if (job.wantPlay) await audio.play().catch(playFailed);
     changed();
+  }
+
+  /**
+   * 从数据库读一首歌，连不上就隔一会儿再试，最多 LOAD_MAX_MS。
+   * 没有这首歌返回 null；一直连不上就抛出错误
+   */
+  async function readWithRetry(id, cancelled) {
+    const deadline = Date.now() + LOAD_MAX_MS;
+    for (let wait = RETRY_MIN_MS; ; wait *= 2) {
+      try {
+        return await withTimeout(getAudio(id), deadline - Date.now());
+      } catch (err) {
+        log('读不出歌曲', `${err?.name} ${err?.message}`);
+        if (cancelled() || Date.now() + wait >= deadline) throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, wait));
+      if (cancelled()) return null;
+    }
+  }
+
+  /** 这首歌读不出来：全部停下（包括静音），老实显示成「暂停」。用户再按播放会重新读 */
+  function giveUp(error) {
+    loading = null;
+    log('放弃读取', error.message);
+    stopBridge();
+    unloadAudio();
+    changed();
+    reportError(error);
+  }
+
+  /** 停下并清空 <audio> */
+  function unloadAudio() {
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+    if (songURL) URL.revokeObjectURL(songURL);
+    songURL = null;
   }
 
   /** 提前把下一首的音频文件从数据库读出来，准备好网址 */
   async function prefetchNext() {
     const song = queue.peekNext();
     if (!song || prefetched?.id === song.id || prefetching === song.id || song.id === queue.current()?.id) return;
+    if (prefetchFailed?.id === song.id && Date.now() < prefetchFailed.retryAt) return;
     prefetching = song.id;
-    const blob = await getAudio(song.id).catch(() => null);
+    const blob = await withTimeout(getAudio(song.id), LOAD_MAX_MS).catch((err) => {
+      log('提前读下一首失败', `${err?.name} ${err?.message}`);
+      return null;
+    });
     if (prefetching === song.id) prefetching = null;
+    if (blob) {
+      prefetchFailed = null;
+    } else {
+      const wait = prefetchFailed?.id === song.id ? Math.min(prefetchFailed.wait * 2, RETRY_MAX_MS) : RETRY_MIN_MS;
+      prefetchFailed = { id: song.id, wait, retryAt: Date.now() + wait };
+    }
     if (!blob || queue.peekNext()?.id !== song.id) return; // 读完时「下一首」已经变了
     if (prefetched) URL.revokeObjectURL(prefetched.url);
     prefetched = { id: song.id, url: URL.createObjectURL(blob) };
@@ -357,7 +408,7 @@ export function createPlayer({
   }
 
   function getSilenceURL() {
-    if (!silenceURL) silenceURL = silentWavURL();
+    silenceURL ??= silentWavURL();
     return silenceURL;
   }
 
@@ -431,15 +482,17 @@ export function createPlayer({
   // ================= 5. 自动补救 =================
   // iPhone 有时让 <audio> 卡住：说自己在播放，进度却不动、没声音。所有补救办法都在这一段：
   //   A. 暂停很久后按继续     → 先重新装一次这首歌（只在亮屏时，v4/v5）
-  //   B. 按继续后 1.5 秒进度不动 → 暂停再播放一次（亮屏锁屏都做，v12）
+  //   B. 按继续后 1.5 秒进度不动 → 暂停再播放一次（亮屏锁屏都做，v12）；锁屏时还不动 → D
   //   C. 看门狗：播放中 3 秒不动  → 暂停再播放 → 重新装歌 → 还不行就停下（只在亮屏时）
-  // 锁屏时不重新装歌：iPhone 锁屏时不允许重新装，装了反而彻底没声音（v5 修过的问题）。
+  //   D. <audio> 报告出错         → 从数据库重新读一次这首歌，接着原来的位置放（亮屏锁屏都做，v15）
+  // 锁屏时 A、C 不重新装歌：iPhone 锁屏时可能不允许，装了反而彻底没声音（v5 修过的问题）。
+  // D 是确定歌已经放不出来了才做，所以锁屏也试。
 
   /** 暂停再播放一次，和用户手动点两下一样 */
   function kick(reason) {
     log('自动补救：暂停再播放', reason);
     audio.pause();
-    audio.play().catch(reportError);
+    audio.play().catch(playFailed);
   }
 
   /** 重新装一次当前这首歌，从第 time 秒开始播放（音频加载好后由 applyPendingSeek 跳过去） */
@@ -448,10 +501,28 @@ export function createPlayer({
     pausedAt = 0;
     audio.src = songURL; // 即使网址一样，重新赋值也会让 <audio> 从头加载
     audio.loop = queue.mode === 'one';
-    audio.play().catch((err) => {
-      if (err.name !== 'AbortError') reportError(err);
-    });
+    audio.play().catch(playFailed);
     changed();
+  }
+
+  /**
+   * D：iPhone 在后台断开数据库时，之前读出来的歌（临时网址）也可能一起失效。
+   * 重新读一次通常就好了。同一首歌在同一个位置又出错，说明文件本身有问题，不再试。
+   * 返回 true 表示已经在处理了
+   */
+  let reread = null; // 上次重新读的是哪首、在第几秒
+  function rescueDeadSong() {
+    const song = queue.current();
+    const time = pendingSeek ?? (audio.currentTime || 0);
+    if (reread?.id === song.id && Math.abs(time - reread.time) < REREAD_GAP) {
+      reread = null;
+      return false;
+    }
+    reread = { id: song.id, time };
+    log('自动补救：从数据库重新读这首歌', `${time.toFixed(1)}s`);
+    if (prefetched) dropPrefetched(prefetched.id); // 提前读好的多半也失效了
+    load(!audio.paused, time > 0 ? time : null);
+    return true;
   }
 
   /** A：暂停了很久，iPhone 可能已经悄悄释放了这首歌。返回 true 表示已经处理了 */
@@ -472,6 +543,11 @@ export function createPlayer({
       if (queue.current() !== song || !isPlayingSong()) return;
       if (audio.currentTime !== startTime) return; // 已经在走了，没问题
       kick('继续后 1.5 秒进度没动');
+      // 亮屏时后面交给看门狗。锁屏时看门狗不动手，这里再看一次：还是没动，多半是歌已经失效了
+      resumeTimer = setTimeout(() => {
+        if (isVisible() || queue.current() !== song || !isPlayingSong() || audio.currentTime !== startTime) return;
+        rescueDeadSong();
+      }, STUCK_MS);
     }, RESUME_CHECK_MS);
   }
 
@@ -536,10 +612,14 @@ export function createPlayer({
     if (!audio.ended && !loading) stopBridge();
   });
 
-  for (const type of ['emptied', 'seeked']) audio.addEventListener(type, changed);
+  audio.addEventListener('emptied', changed);
+  audio.addEventListener('seeked', () => {
+    if (holdsSong()) changed(); // 循环放静音时每一圈都会触发，不用理
+  });
 
   audio.addEventListener('timeupdate', () => {
     applyPendingSeek();
+    if (reread && isPlayingSong() && Math.abs(audio.currentTime - reread.time) >= REREAD_GAP) reread = null;
     emit('player:time', getState());
     updateBridge();
     // 锁屏时 'playing' 事件有时不来，或者上次提前读取失败了，播放中再检查一次。已经读好时几乎不花时间
@@ -565,7 +645,9 @@ export function createPlayer({
   });
 
   audio.addEventListener('error', () => {
-    if (holdsSong()) reportError(audio.error ?? new Error('无法解码'));
+    if (!holdsSong() || loading) return; // 正在换歌，旧歌出错不用管
+    const error = audio.error ?? new Error('无法解码'); // 先记下来，重新装歌后就没有了
+    if (!rescueDeadSong()) giveUp(error);
   });
 
   // 换歌那几秒，用户在锁屏按了暂停，系统却直接暂停了静音桥
@@ -579,6 +661,11 @@ export function createPlayer({
     if (bridge.active && audio.paused && !loading && Date.now() - bridge.startedAt > BRIDGE_MAX_MS) stopBridge();
   });
 
+  /** audio.play() 失败。AbortError 是被换歌打断，属于正常；NotSupportedError 会另外触发 'error' 事件，在那里处理 */
+  function playFailed(err) {
+    if (err.name !== 'AbortError' && err.name !== 'NotSupportedError') reportError(err);
+  }
+
   function reportError(error) {
     console.error('播放出错：', error);
     emit('player:error', { song: queue.current(), error });
@@ -591,9 +678,18 @@ export function createPlayer({
   };
 }
 
-/** 生成一段 0.1 秒的静音 WAV */
+/** 等 promise，超过 ms 毫秒就算失败 */
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('读取超时')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** 生成一段 1 秒的静音 WAV。用 data: 网址，因为 blob: 网址在 iPhone 后台可能失效 */
 function silentWavURL() {
-  const n = 800;
+  const n = 8000;
   const buf = new ArrayBuffer(44 + n);
   const v = new DataView(buf);
   const text = (offset, s) => [...s].forEach((c, i) => v.setUint8(offset + i, c.charCodeAt(0)));
@@ -602,5 +698,5 @@ function silentWavURL() {
   v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true);
   text(36, 'data'); v.setUint32(40, n, true);
   new Uint8Array(buf, 44).fill(128); // 8 位 PCM 的「静音」是 128
-  return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  return `data:audio/wav;base64,${btoa(String.fromCharCode(...new Uint8Array(buf)))}`;
 }

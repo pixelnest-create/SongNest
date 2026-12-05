@@ -2,6 +2,7 @@
 import { startRouter } from './router.js';
 import { icon } from './icons.js';
 import { toast } from './ui.js';
+import { confirmDialog } from './dialogs.js';
 import { mountPlayerBar } from './player-bar.js';
 import { getState, startShuffleAll } from './player.js';
 import { setupMediaSession } from './media-session.js';
@@ -46,7 +47,21 @@ function markCurrent() {
 }
 window.addEventListener('player:change', markCurrent);
 
-window.addEventListener('player:error', (e) => {
+let askingReload = false;
+window.addEventListener('player:error', async (e) => {
+  // 自动重连也没用（有的 iOS 版本断开后只有刷新才能恢复）：让用户一点就能刷新
+  if (e.detail.error?.name === 'DatabaseLostError') {
+    if (askingReload) return;
+    askingReload = true;
+    const ok = await confirmDialog({
+      title: '歌曲读不出来了',
+      message: '手机断开了 SongNest 的歌曲数据库，自动重连没有成功。刷新一下通常就好，歌曲和歌单不会丢。',
+      confirmLabel: '刷新',
+    });
+    askingReload = false;
+    if (ok) location.reload();
+    return;
+  }
   const title = e.detail.song?.title;
   toast(title ? `无法播放「${title}」` : '无法播放这首歌', { duration: 4000 });
 });

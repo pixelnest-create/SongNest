@@ -4,12 +4,20 @@
 const DB_NAME = 'songnest';
 const DB_VERSION = 1;
 
-let dbPromise = null;
+const OPEN_TIMEOUT = 5000;
+const READ_TIMEOUT = 15000;
+const AUDIO_TIMEOUT = 5000; // 播放等着用，早点重试
 
-/** 打开数据库（只打开一次，之后复用） */
+let dbPromise = null;
+let report = () => {};
+
+/** 数据库断开、重连时调用 fn(说明)，用来写进「播放记录」 */
+export function onDBTrouble(fn) { report = fn; }
+
+/** 打开数据库（平时只打开一次，之后复用；断开后会重新打开，见 run） */
 function openDB() {
   if (!dbPromise) {
-    dbPromise = new Promise((resolve, reject) => {
+    const opening = new Promise((resolve, reject) => {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
 
       // 第一次打开、或者版本号升高时，在这里建表
@@ -22,12 +30,68 @@ function openDB() {
         const playlists = db.createObjectStore('playlists', { keyPath: 'id' });
         playlists.createIndex('createdAt', 'createdAt');
       };
-      req.onsuccess = () => resolve(req.result);
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => { // 系统主动断开了（不是我们自己关的）
+          report('数据库被系统断开');
+          forget(opening);
+        };
+        resolve(db);
+      };
       req.onerror = () => reject(req.error);
     });
+    dbPromise = opening;
+    opening.catch(() => forget(opening)); // 没打开成功：下次重新打开，不要一直记着这次失败
   }
   return dbPromise;
 }
+
+/** 不再用这个连接，下次会重新打开 */
+function forget(connection) {
+  if (dbPromise === connection) dbPromise = null;
+}
+
+/** 这些错误可能是连接断了。TimeoutError 是下面 withTimeout 给的 */
+const LOST_ERRORS = ['UnknownError', 'InvalidStateError', 'AbortError', 'TimeoutError'];
+
+function withTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new DOMException('数据库没有回应', 'TimeoutError')), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * 所有读写都从这里走：开一个事务，交给 work(tx) 去做，返回它的结果。
+ *
+ * iPhone 在后台放久了，可能把数据库连接断开，以前要刷新网页才能恢复（v15）。
+ * 现在发现断了就重新连接，再做一次。有时断了也不报错，只是一直没回应，所以读取有时间限制。
+ * 写入一旦开始就不自动重做，免得写两遍；但会换新连接，用户再操作一次就好。
+ */
+async function run(stores, mode, work, timeout = READ_TIMEOUT) {
+  for (let attempt = 1; ; attempt++) {
+    const connection = openDB();
+    let started = false;
+    try {
+      const db = await withTimeout(connection, OPEN_TIMEOUT);
+      const tx = db.transaction(stores, mode);
+      started = true;
+      const job = work(tx);
+      return await (mode === 'readonly' ? withTimeout(job, timeout) : job);
+    } catch (err) {
+      if (!LOST_ERRORS.includes(err?.name)) throw err;
+      report(`数据库出错，准备重新连接（${err.name}）`);
+      if (dbPromise === connection) {
+        forget(connection);
+        connection.then((db) => db.close(), () => {}); // 还在进行的其他事务会先做完
+      }
+      if (attempt === 2 || (started && mode === 'readwrite')) throw err;
+    }
+  }
+}
+
+const read = (store, work, timeout) => run(store, 'readonly', (tx) => work(tx.objectStore(store)), timeout);
 
 /** 把 IndexedDB 的请求包装成 Promise，这样就能用 await */
 function result(request) {
@@ -61,36 +125,34 @@ export function newId() {
 
 /** 所有歌曲的元数据（不含音频），最新导入的在前 */
 export async function getAllSongs() {
-  const db = await openDB();
-  const songs = await result(db.transaction('songs').objectStore('songs').getAll());
+  const songs = await read('songs', (store) => result(store.getAll()));
   return songs.sort((a, b) => b.addedAt - a.addedAt);
 }
 
 /** 这个文件（文件名 + 大小）是否已经导入过 */
 export async function hasFileKey(fileKey) {
-  const db = await openDB();
-  const key = await result(db.transaction('songs').objectStore('songs').index('fileKey').getKey(fileKey));
+  const key = await read('songs', (store) => result(store.index('fileKey').getKey(fileKey)));
   return key !== undefined;
 }
 
 /** 保存一首歌：元数据和音频在同一个事务里写入，要么都成功，要么都失败 */
 export async function addSong(song, audioBlob) {
-  const db = await openDB();
-  const tx = db.transaction(['songs', 'audio'], 'readwrite');
-  tx.objectStore('songs').add(song);
-  tx.objectStore('audio').add({ id: song.id, blob: audioBlob });
-  await finished(tx);
+  await run(['songs', 'audio'], 'readwrite', (tx) => {
+    tx.objectStore('songs').add(song);
+    tx.objectStore('audio').add({ id: song.id, blob: audioBlob });
+    return finished(tx);
+  });
 }
 
 /** 修改一首歌的部分字段，例如补上时长：updateSong(id, { duration: 200 }) */
 export async function updateSong(id, patch) {
-  const db = await openDB();
-  const tx = db.transaction('songs', 'readwrite');
-  const store = tx.objectStore('songs');
-  const song = await result(store.get(id));
-  if (song) store.put({ ...song, ...patch });
-  await finished(tx);
-  return song ? { ...song, ...patch } : null;
+  return run('songs', 'readwrite', async (tx) => {
+    const store = tx.objectStore('songs');
+    const song = await result(store.get(id));
+    if (song) store.put({ ...song, ...patch });
+    await finished(tx);
+    return song ? { ...song, ...patch } : null;
+  });
 }
 
 /**
@@ -99,16 +161,16 @@ export async function updateSong(id, patch) {
  * 新文件如果已经作为另一首歌导入过，会抛出 ConstraintError。
  */
 export async function replaceSongAudio(id, audioBlob, patch) {
-  const db = await openDB();
-  const tx = db.transaction(['songs', 'audio'], 'readwrite');
-  const songs = tx.objectStore('songs');
-  const song = await result(songs.get(id));
-  if (!song) throw new Error('歌曲不存在');
-  const updated = { ...song, ...patch };
-  songs.put(updated);
-  tx.objectStore('audio').put({ id, blob: audioBlob });
-  await finished(tx);
-  return updated;
+  return run(['songs', 'audio'], 'readwrite', async (tx) => {
+    const songs = tx.objectStore('songs');
+    const song = await result(songs.get(id));
+    if (!song) throw new Error('歌曲不存在');
+    const updated = { ...song, ...patch };
+    songs.put(updated);
+    tx.objectStore('audio').put({ id, blob: audioBlob });
+    await finished(tx);
+    return updated;
+  });
 }
 
 /**
@@ -116,32 +178,29 @@ export async function replaceSongAudio(id, audioBlob, patch) {
  * 三张表在同一个事务里修改，不会出现「歌删了但歌单里还留着」的情况。
  */
 export async function deleteSong(id) {
-  const db = await openDB();
-  const tx = db.transaction(['songs', 'audio', 'playlists'], 'readwrite');
-  tx.objectStore('songs').delete(id);
-  tx.objectStore('audio').delete(id);
-  const playlists = tx.objectStore('playlists');
-  for (const p of await result(playlists.getAll())) {
-    if (p.songIds.includes(id)) {
-      playlists.put({ ...p, songIds: p.songIds.filter((s) => s !== id), updatedAt: Date.now() });
+  await run(['songs', 'audio', 'playlists'], 'readwrite', async (tx) => {
+    tx.objectStore('songs').delete(id);
+    tx.objectStore('audio').delete(id);
+    const playlists = tx.objectStore('playlists');
+    for (const p of await result(playlists.getAll())) {
+      if (p.songIds.includes(id)) {
+        playlists.put({ ...p, songIds: p.songIds.filter((s) => s !== id), updatedAt: Date.now() });
+      }
     }
-  }
-  await finished(tx);
+    await finished(tx);
+  });
   notifyChange();
 }
 
-/** 读取一首歌的音频文件（播放时用） */
+/** 读取一首歌的音频文件（播放时用）。没有这首歌返回 null；数据库连不上会抛出错误 */
 export async function getAudio(id) {
-  const db = await openDB();
-  const row = await result(db.transaction('audio').objectStore('audio').get(id));
+  const row = await read('audio', (store) => result(store.get(id)), AUDIO_TIMEOUT);
   return row?.blob ?? null;
 }
 
 /** 按 id 列表读取多首歌，保持列表顺序；已经不存在的歌会被跳过 */
 export async function getSongsByIds(ids) {
-  const db = await openDB();
-  const store = db.transaction('songs').objectStore('songs');
-  const songs = await Promise.all(ids.map((id) => result(store.get(id))));
+  const songs = await read('songs', (store) => Promise.all(ids.map((id) => result(store.get(id)))));
   return songs.filter(Boolean);
 }
 
@@ -154,23 +213,25 @@ function notifyChange() {
 
 /** 所有歌单，先建的在前 */
 export async function getAllPlaylists() {
-  const db = await openDB();
-  const list = await result(db.transaction('playlists').objectStore('playlists').getAll());
+  const list = await read('playlists', (store) => result(store.getAll()));
   return list.sort((a, b) => a.createdAt - b.createdAt);
 }
 
 export async function getPlaylist(id) {
-  const db = await openDB();
-  return (await result(db.transaction('playlists').objectStore('playlists').get(id))) ?? null;
+  return (await read('playlists', (store) => result(store.get(id)))) ?? null;
+}
+
+function addPlaylist(playlist) {
+  return run('playlists', 'readwrite', (tx) => {
+    tx.objectStore('playlists').add(playlist);
+    return finished(tx);
+  });
 }
 
 export async function createPlaylist(name) {
   const now = Date.now();
   const playlist = { id: newId(), name, songIds: [], createdAt: now, updatedAt: now };
-  const db = await openDB();
-  const tx = db.transaction('playlists', 'readwrite');
-  tx.objectStore('playlists').add(playlist);
-  await finished(tx);
+  await addPlaylist(playlist);
   notifyChange();
   return playlist;
 }
@@ -180,14 +241,15 @@ export async function createPlaylist(name) {
  * 避免两处同时修改时互相覆盖。change 函数接收旧歌单，返回新歌单。
  */
 async function updatePlaylist(id, change) {
-  const db = await openDB();
-  const tx = db.transaction('playlists', 'readwrite');
-  const store = tx.objectStore('playlists');
-  const old = await result(store.get(id));
-  if (!old) throw new Error('歌单不存在');
-  const updated = { ...change(old), updatedAt: Date.now() };
-  store.put(updated);
-  await finished(tx);
+  const updated = await run('playlists', 'readwrite', async (tx) => {
+    const store = tx.objectStore('playlists');
+    const old = await result(store.get(id));
+    if (!old) throw new Error('歌单不存在');
+    const changed = { ...change(old), updatedAt: Date.now() };
+    store.put(changed);
+    await finished(tx);
+    return changed;
+  });
   notifyChange();
   return updated;
 }
@@ -243,14 +305,13 @@ export async function getEverythingForBackup() {
  * onProgress(done, total) 用来显示进度。返回 { added, skipped, playlistsAdded, playlistsMerged }
  */
 export async function restoreFromBackup({ songs, playlists }, onProgress = () => {}) {
-  const db = await openDB();
   const summary = { added: 0, skipped: 0, playlistsAdded: 0, playlistsMerged: 0 };
   const idMap = new Map(); // 备份里的歌曲 id → 歌曲库里实际的 id（同一个文件已经以别的 id 存在时会不同）
 
   for (const [i, { audio, ...song }] of songs.entries()) {
     onProgress(i, songs.length);
     const [existing] = await getSongsByIds([song.id]);
-    const sameFile = existing ? null : await result(db.transaction('songs').objectStore('songs').index('fileKey').get(song.fileKey));
+    const sameFile = existing ? null : await read('songs', (store) => result(store.index('fileKey').get(song.fileKey)));
     if (existing || sameFile) {
       idMap.set(song.id, (existing ?? sameFile).id);
       summary.skipped++;
@@ -279,9 +340,7 @@ export async function restoreFromBackup({ songs, playlists }, onProgress = () =>
     } else {
       // 封面和歌曲音频一样，先读成一份独立的 Blob 再存
       const cover = p.cover instanceof Blob ? new Blob([await p.cover.arrayBuffer()], { type: p.cover.type }) : null;
-      const tx = db.transaction('playlists', 'readwrite');
-      tx.objectStore('playlists').add({ ...p, songIds, cover });
-      await finished(tx);
+      await addPlaylist({ ...p, songIds, cover });
       summary.playlistsAdded++;
     }
   }
@@ -292,9 +351,9 @@ export async function restoreFromBackup({ songs, playlists }, onProgress = () =>
 
 /** 删除歌单（歌曲本身不会被删除） */
 export async function deletePlaylist(id) {
-  const db = await openDB();
-  const tx = db.transaction('playlists', 'readwrite');
-  tx.objectStore('playlists').delete(id);
-  await finished(tx);
+  await run('playlists', 'readwrite', (tx) => {
+    tx.objectStore('playlists').delete(id);
+    return finished(tx);
+  });
   notifyChange();
 }

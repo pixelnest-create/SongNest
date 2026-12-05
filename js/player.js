@@ -8,7 +8,7 @@
 //   'player:change'  歌曲、播放/暂停、模式等状态变了（detail 是 getState() 的结果）
 //   'player:time'    播放进度变了（每秒触发几次）
 //   'player:error'   某首歌无法播放
-import { getAllSongs, getAudio, updateSong } from './db.js';
+import { getAllSongs, getAudio, onDBTrouble, updateSong } from './db.js';
 import { logEvent } from './play-log.js';
 import { MODES, MODE_LABELS } from './play-queue.js';
 import { createPlayer } from './player-engine.js';
@@ -16,6 +16,8 @@ import { createPlayer } from './player-engine.js';
 export { MODES, MODE_LABELS };
 
 const MODE_KEY = 'songnest.mode';
+
+onDBTrouble(logEvent);
 
 const player = createPlayer({
   audio: new Audio(),
