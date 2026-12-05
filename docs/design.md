@@ -200,6 +200,8 @@ SongNest/
 │   ├── db.js                # IndexedDB 封装（只有这个文件直接操作数据库）
 │   ├── importer.js          # 文件导入流程
 │   ├── metadata.js          # 从音频字节里读标题、歌手、封面、时长（纯函数）
+│   ├── video-audio.js       # 从视频里取出声音，存成 m4a（不重新压缩）
+│   ├── slim-videos.js       # 把以前导入的整个视频换成只有声音
 │   ├── ui.js                # 共用小工具：转义、时长格式、封面、提示条
 │   ├── icons.js             # SVG 图标
 │   ├── player.js            # 播放器对外接口：界面都通过它控制播放

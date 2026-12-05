@@ -6,6 +6,7 @@ import { BackupError, backupFileName, buildBackup, parseBackup } from '../backup
 import { confirmDialog, textDialog } from '../dialogs.js';
 import { pickFiles } from '../importer.js';
 import { clearLog, getLogText } from '../play-log.js';
+import { isSlimming, slimVideos, videosToSlim } from '../slim-videos.js';
 // 生成好、等待保存的备份文件。
 // 为什么要分两步（先「导出备份」，再「保存备份文件」）：iPhone 只允许在用户点击的那一刻
 // 打开「分享 / 存储到文件」，而生成备份需要先读数据库，等读完那一刻已经过去了。
@@ -21,6 +22,7 @@ export async function renderMore(container) {
   ]);
   const songBytes = songs.reduce((sum, s) => sum + (s.fileSize || 0) + (s.cover?.size || 0), 0)
     + playlists.reduce((sum, p) => sum + (p.cover?.size || 0), 0);  const free = estimate?.quota && estimate?.usage != null ? estimate.quota - estimate.usage : null;
+  const videos = videosToSlim(songs);
 
   container.innerHTML = `
     <header class="page-header">
@@ -32,6 +34,16 @@ export async function renderMore(container) {
       <p class="card-stat">${formatBytes(songBytes)}</p>
       <p class="card-text">${songs.length} 首歌、${playlists.length} 个歌单${free != null ? ` · 这个应用还可以使用约 ${formatBytes(free)}` : ''}</p>
     </section>
+
+    ${videos.length ? `
+      <section class="card">
+        <h2 class="card-title">视频歌曲瘦身</h2>
+        <p class="card-text">有 ${videos.length} 首歌可能存着整个视频，共 ${formatBytes(videos.reduce((sum, s) => sum + (s.fileSize || 0), 0))}。可以只留下声音：音质不变，占用的空间小很多。</p>
+        <div class="card-actions">
+          <button class="btn btn-accent" data-action="slim" ${isSlimming() ? 'disabled' : ''}>${isSlimming() ? '正在处理…' : '只保留声音'}</button>
+        </div>
+      </section>
+    ` : ''}
 
     <section class="card">
       <h2 class="card-title">备份与恢复</h2>
@@ -72,10 +84,38 @@ export async function renderMore(container) {
       case 'export': await exportBackup(target); break;
       case 'save-backup': saveBackup(); break;
       case 'restore': await restoreBackup(pickFiles({ multiple: false, accept: '' })); break;
+      case 'slim': await slimFlow(target); break;
       case 'copy-log': copyLog(); break;
       case 'clear-log': clearLog(); toast('播放记录已清空'); break;
     }
   };
+}
+
+/** 视频歌曲瘦身：确认 → 逐首处理 → 告诉用户省了多少 */
+async function slimFlow(button) {
+  const ok = await confirmDialog({
+    title: '只保留声音？',
+    message: '会删掉 SongNest 里这些视频的画面，不能恢复；相册里的原视频不受影响。歌名、封面和歌单都不变。处理时请让 SongNest 开在屏幕上；如果正在播放其中一首，它会从头开始放。',
+    confirmLabel: '只保留声音',
+  });
+  if (!ok || isSlimming()) return;
+  button.disabled = true;
+  button.textContent = '正在处理…';
+
+  try {
+    const { slimmed, kept, failed, saved } = await slimVideos((done, total) => {
+      toast(`正在处理 ${done + 1}/${total}…`, { sticky: true });
+    });
+    const parts = [];
+    if (slimmed) parts.push(`${slimmed} 首只留下了声音，省出 ${formatBytes(saved)}`);
+    if (kept) parts.push(`${kept} 首取不出声音，保留原视频`);
+    if (failed) parts.push(`${failed} 首出错，可以再试一次`);
+    toast(parts.join('，') || '这些歌本来就只有声音', { duration: 5000 });
+  } catch (err) {
+    console.error(err);
+    toast('处理时出错，请重试', { duration: 4000 });
+  }
+  window.dispatchEvent(new Event('library:change')); // 重新渲染本页，更新占用空间
 }
 
 /** 复制播放记录（必须在点击时直接调用，iPhone 才允许写剪贴板） */

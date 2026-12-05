@@ -169,6 +169,7 @@ async function replaceAudioFlow(song, files) {
     fileSize: info.fileSize,
     fileKey: info.fileKey,
     mimeType: info.mimeType,
+    audioOnly: info.audioOnly,
     duration: info.duration,
   };
   const coverAdded = !song.cover && info.cover;

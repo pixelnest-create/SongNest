@@ -2,6 +2,7 @@
 import { addSong, hasFileKey, newId } from './db.js';
 import { parseMetadata } from './metadata.js';
 import { toast } from './ui.js';
+import { extractAudio } from './video-audio.js';
 
 const MIME_BY_EXT = {
   mp3: 'audio/mpeg',
@@ -12,7 +13,7 @@ const MIME_BY_EXT = {
   flac: 'audio/flac',
   ogg: 'audio/ogg',
   opus: 'audio/ogg',
-  // 视频：只播放里面的声音（iPhone 拍的视频是 .mov）
+  // 视频：只取出里面的声音来存（iPhone 拍的视频是 .mov）
   mov: 'video/quicktime',
   m4v: 'video/mp4',
 };
@@ -106,7 +107,9 @@ export function fileKeyOf(file) {
 /**
  * 读取一个音频文件：检查格式、读出标题/歌手/专辑/封面/时长。
  * 导入和「替换音频文件」都用它。
- * @returns {Promise<{blob, title, artist, album, duration, cover, fileName, fileSize, fileKey, mimeType}>}
+ * 视频只留下声音；取不出来（少见的格式）就照旧存整个视频。
+ * fileSize 是实际存下的大小；fileKey 始终按原文件算，这样同一个视频不会重复导入。
+ * @returns {Promise<{blob, title, artist, album, duration, cover, fileName, fileSize, fileKey, mimeType, audioOnly}>}
  */
 export async function readAudioFile(file) {
   const mimeType = mimeOf(file);
@@ -118,7 +121,10 @@ export async function readAudioFile(file) {
   const buffer = await metadataBuffer(file);
   const meta = parseMetadata(buffer);
   // 大文件直接引用原文件，不复制一份到内存里（视频可能很大）
-  const blob = new Blob([file.size <= BIG_FILE ? buffer : file], { type: mimeType });
+  const original = new Blob([file.size <= BIG_FILE ? buffer : file], { type: mimeType });
+  const { blob, audioOnly } = maybeVideo({ mimeType, fileName: file.name })
+    ? await withoutPicture(original)
+    : { blob: original, audioOnly: true };
 
   return {
     blob,
@@ -128,10 +134,33 @@ export async function readAudioFile(file) {
     duration: meta.duration ?? (await durationFromAudio(blob)),
     cover: meta.cover ? await makeThumbnail(new Blob([meta.cover.data], { type: meta.cover.mime })) : null,
     fileName: file.name,
-    fileSize: file.size,
+    fileSize: blob.size,
     fileKey: fileKeyOf(file),
-    mimeType,
+    mimeType: blob.type,
+    audioOnly,
   };
+}
+
+/** 从类型和文件名看，可能是视频（.mp4 也可能只有声音，要打开文件才知道） */
+export function maybeVideo({ mimeType, fileName }) {
+  return Boolean(mimeType?.startsWith('video/')) || /.(mp4|mov|m4v)$/i.test(fileName ?? '');
+}
+
+/**
+ * 去掉画面，只留声音。返回 { blob, audioOnly }，记在歌曲上的 audioOnly：
+ *   true  只有声音了
+ *   false 取不出来，保留整个视频，以后也不用再试
+ *   没有  还没处理过（v14 以前导入的，或者这次读取出错），以后可以在「更多」里再处理
+ */
+async function withoutPicture(original) {
+  try {
+    const result = await extractAudio(original);
+    if (result.kind === 'audio') return { blob: result.blob, audioOnly: true };
+    return { blob: original, audioOnly: result.kind === 'no-video' };
+  } catch (err) {
+    console.error('取出声音时出错，先保留整个视频：', err);
+    return { blob: original };
+  }
 }
 
 /** 优先按扩展名判断类型（不同系统给的 file.type 不统一） */
