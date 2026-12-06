@@ -1,7 +1,7 @@
 // 锁屏控制：通过 Media Session API 告诉系统「正在播放什么」，
 // 并接收锁屏界面、控制中心、耳机按钮的操作。
 // iPhone 锁屏、控制中心，电脑浏览器的媒体控制面板都会用到这些信息。
-import { getState, isBridging, next, pause, play, prev, seek } from './player.js';
+import { getState, next, pause, play, prev, seek } from './player.js';
 import { logEvent } from './play-log.js';
 import { toneFor } from './ui.js';
 import { placeholderFill, songColor } from './song-colors.js';
@@ -10,9 +10,9 @@ const supported = 'mediaSession' in navigator;
 
 /** 系统按钮 → 播放器函数。导出是为了方便测试 */
 export const actions = {
-  // 换歌那几秒，锁屏界面可能以为「静音桥」才是正在播放的那个、显示成暂停状态，
-  // 这时用户按的「播放」其实是想暂停正在响的歌
-  play: () => (isBridging() && getState().playing ? pause() : play()),
+  // 锁屏界面显示成「暂停」、歌却在响时（比如换歌那几秒，它以为「静音桥」才是正在播放的那个），
+  // 用户按的「播放」其实是想暂停正在响的歌。锁屏显示正确时，歌在响它只会给「暂停」按钮，不会走到这里
+  play: () => (getState().playing ? pause() : play()),
   pause: () => pause(),
   stop: () => pause(),
   previoustrack: () => prev(),
@@ -58,6 +58,16 @@ export function setupMediaSession() {
       navigator.mediaSession.metadata = null;
     }
     navigator.mediaSession.playbackState = !state.song ? 'none' : state.playing ? 'playing' : 'paused';
+    updatePosition(state);
+  });
+
+  // 锁屏的那一刻再把「播放中还是暂停、放到哪了」告诉系统一次，让锁屏界面和真实情况对上
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden') return;
+    const state = getState();
+    if (!state.song) return;
+    logEvent('锁屏时告诉系统', state.playing ? '在播放' : '暂停中');
+    navigator.mediaSession.playbackState = state.playing ? 'playing' : 'paused';
     updatePosition(state);
   });
 }

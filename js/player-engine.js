@@ -427,17 +427,21 @@ export function createPlayer({
     return bridge.active;
   }
 
-  /** 在用户点击时调用：播一下再停，这个元素以后就能在后台播放了 */
+  /**
+   * 在用户点击时调用：叫它播放、马上又停下，这个元素以后就能在后台播放了。
+   * iOS 在「点击时调用了 play()」的那一刻就解锁这个元素，不需要它真的出声。
+   * v16：以前等它真的放起来才停，它比真正的歌晚一点开始，锁屏界面就把它当成了「正在播放的那个」：
+   * 显示成暂停、进度不走、按钮全都没用。现在当场就停，它根本不会出声，锁屏界面只认真正的歌。
+   */
   function primeBridge() {
     if (bridge.primed) return;
     bridge.primed = true;
     bridgeAudio.src = getSilenceURL();
-    bridgeAudio.play().then(() => {
-      if (!bridge.active) emptyBridge();
-    }).catch(() => {
-      bridge.primed = false; // 没成功，下次点击再试
-      emptyBridge();
+    bridgeAudio.play().catch((err) => {
+      // 被下面的 pause() 打断（AbortError）是正常的；被浏览器拦下才算没解锁，下次点击再试
+      if (err?.name === 'NotAllowedError') bridge.primed = false;
     });
+    if (!bridge.active) emptyBridge();
   }
 
   function startBridge() {

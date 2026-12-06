@@ -179,6 +179,38 @@ test('v10：快放完时开始静音桥，下一首响了就停；平时静音�
   assert.equal(env.bridgeAudio.hasAttribute('src'), false);
 });
 
+test('v16：点击时解锁静音桥，但当场就停，不让它抢走锁屏界面', async (t) => {
+  const env = setup(t);
+  let bridgePlays = 0;
+  env.bridgeAudio.addEventListener('play', () => bridgePlays++);
+  env.player.playQueue(SONGS, 0);
+  assert.equal(bridgePlays, 1, '点击时叫它播放过一次（这样 iOS 才解锁它）');
+  assert.equal(env.bridgeAudio.paused, true, '马上就停了');
+  assert.equal(env.bridgeAudio.hasAttribute('src'), false, '而且是空的');
+  await flush();
+  env.audio.ready();
+  await flush();
+  assert.equal(env.bridgeAudio.paused, true, '歌放起来以后静音桥也没在放');
+  env.audio.at(197);
+  assert.equal(env.player.isBridging(), true, '解锁成功，快放完时照样能搭桥');
+});
+
+test('v16：静音桥解锁被浏览器拦下 → 下次点击再试', async (t) => {
+  const env = setup(t);
+  env.bridgeAudio.blockPlay = true;
+  await startPlaying(env);
+  env.audio.at(197);
+  assert.equal(env.player.isBridging(), false, '没解锁就不搭桥');
+  env.bridgeAudio.blockPlay = false;
+  env.player.pause();
+  env.player.play(); // 用户又点了一下
+  let bridgePlays = 0;
+  env.bridgeAudio.addEventListener('play', () => bridgePlays++);
+  env.audio.at(197.5);
+  assert.equal(env.player.isBridging(), true);
+  assert.equal(bridgePlays, 1);
+});
+
 test('静音桥：往回拖进度就撤掉', async (t) => {
   const env = setup(t);
   await startPlaying(env);
