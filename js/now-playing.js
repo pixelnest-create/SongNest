@@ -1,11 +1,12 @@
 // 全屏播放页：大封面、歌名、进度条、播放模式、上一首、播放/暂停、下一首。
-// 点底部播放条打开，点左上角的 ⌄ 或按 Esc 关闭。
+// 点底部播放条打开，点左上角的 ⌄ 或按 Esc 关闭。右上角的列表按钮打开「播放列表」抽屉（queue-sheet.js）。
 // 背景颜色：歌曲选了颜色就用它，否则跟随封面的主色调（见 cover-color.js）。
 import { icon } from './icons.js';
 import { animateIn, songCoverHTML, toast } from './ui.js';
 import { MODE_LABELS, cycleMode, getState, next, prev, toggle } from './player.js';
 import { mountProgress, progressHTML } from './progress.js';
 import { coverHue } from './cover-color.js';
+import { openQueueSheet } from './queue-sheet.js';
 
 const MODE_ICONS = { loop: 'repeat', one: 'repeat-once', shuffle: 'shuffle', order: 'order' };
 
@@ -21,7 +22,7 @@ function build() {
       <header class="np-header">
         <button class="icon-btn" data-action="close" aria-label="收起播放页">${icon('chevron-down')}</button>
         <span class="np-label">正在播放</span>
-        <span class="icon-btn" aria-hidden="true"></span>
+        <button class="icon-btn" data-action="queue" aria-label="播放列表">${icon('list')}</button>
       </header>
 
       <div class="np-body">
@@ -93,6 +94,7 @@ function build() {
       case 'prev': prev(); break;
       case 'next': next(); break;
       case 'mode': toast(MODE_LABELS[cycleMode()]); break;
+      case 'queue': openQueueSheet(); break;
     }
   });
 

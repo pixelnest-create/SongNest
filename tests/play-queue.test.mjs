@@ -104,3 +104,25 @@ test('替换歌曲信息：返回是不是当前这首', () => {
   assert.equal(q.current().title, '新');
   assert.equal(q.replace({ id: 'b', title: '新' }), false);
 });
+
+test('v18 播放列表：list() 按播放顺序列出；jumpTo 跳到某个位置，超出范围不动', () => {
+  const q = createQueue({ mode: 'loop' });
+  q.set(songs, 1);
+  assert.deepEqual(q.list().map((s) => s.id), ['a', 'b', 'c', 'd']);
+  assert.equal(q.position, 2);
+  assert.equal(q.jumpTo(3), true);
+  assert.equal(q.current().id, 'd');
+  assert.equal(q.jumpTo(4), false);
+  assert.equal(q.jumpTo(-1), false);
+  assert.equal(q.current().id, 'd');
+
+  let x = 7;
+  const s = createQueue({ mode: 'shuffle', random: () => ((x = (x * 9301 + 49297) % 233280) / 233280) });
+  s.set(songs, 2);
+  const shown = s.list().map((song) => song.id);
+  assert.equal(shown[0], 'c', '随机模式：列表就是打乱后的顺序，当前这首排第一');
+  s.jumpTo(2);
+  assert.equal(s.current().id, shown[2]);
+  s.advance();
+  assert.equal(s.current().id, shown[3], '跳过去以后，下一首接着列表往下放');
+});

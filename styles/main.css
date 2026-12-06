@@ -719,6 +719,64 @@ dialog::backdrop { background: rgb(20 12 4 / 0.4); }
 .np-play:active { transform: scale(0.92); background: rgb(0 0 0 / 0.05); }
 .np-skip:disabled { opacity: 0.3; cursor: default; transform: none; background: none; }
 
+/* 「播放列表」抽屉（queue-sheet.js）：从大屏播放页下方滑出，高度固定，列表在里面滚动 */
+.queue-panel {
+  height: 62dvh;
+  padding-top: 0;
+}
+.queue-grab {
+  padding: 8px 4px 10px;
+  cursor: grab;
+  touch-action: none; /* 拖顶部时只拖抽屉，不让页面跟着滚 */
+  user-select: none;
+  -webkit-user-select: none;
+}
+.queue-handle {
+  display: block;
+  width: 36px;
+  height: 5px;
+  margin: 0 auto 10px;
+  border-radius: 3px;
+  background: var(--text-2);
+  opacity: 0.35;
+}
+.queue-header { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.queue-heading { margin: 0; font-size: 17px; font-weight: 600; }
+.queue-heading span { font-size: 13px; font-weight: 400; color: var(--text-2); }
+.queue-mode { font-size: 13px; color: var(--text-2); }
+
+.queue-list { list-style: none; margin: 0 -16px; padding: 0 8px; }
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  padding: 6px 8px;
+  border-radius: var(--radius-card);
+  text-align: left;
+  transition: background-color 120ms ease-out;
+}
+.queue-item:active { background: var(--card-2); }
+.queue-index {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  flex-shrink: 0;
+  font-size: 13px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+.queue-index .icon { width: 18px; height: 18px; }
+.queue-text { flex: 1; min-width: 0; }
+.queue-title,
+.queue-artist { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.queue-artist { font-size: 13px; color: var(--text-2); }
+.queue-item.is-current { background: var(--card); }
+.queue-item.is-current .queue-title,
+.queue-item.is-current .queue-index { color: var(--accent-text); font-weight: 600; }
+
 /* 全屏播放页里的提示条：放在按钮上方 */
 .now-playing .toast { bottom: calc(env(safe-area-inset-bottom) + 150px); }
 

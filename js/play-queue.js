@@ -79,6 +79,18 @@ export function createQueue({ mode = 'loop', random = Math.random } = {}) {
       return true;
     },
 
+    /** 按播放顺序排好的全部歌曲（大屏播放页的「播放列表」抽屉用）。当前这首是第 position 首 */
+    list() {
+      return order.map((i) => songs[i]);
+    },
+
+    /** 跳到播放顺序里的第 index 首（从 0 开始）。超出范围返回 false，位置不变 */
+    jumpTo(index) {
+      if (!Number.isInteger(index) || index < 0 || index >= order.length) return false;
+      pos = index;
+      return true;
+    },
+
     /** 有没有下一首：只有「顺序播放」到了最后一首时才没有 */
     hasNext() {
       return Boolean(this.current()) && (mode !== 'order' || pos < order.length - 1);

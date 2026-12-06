@@ -33,7 +33,7 @@ const player = createPlayer({
   },
 });
 
-export const { getState, playQueue, play, pause, toggle, next, prev, seek, refreshSong, removeSong, isBridging } = player;
+export const { getState, getQueue, jumpTo, playQueue, play, pause, toggle, next, prev, seek, refreshSong, removeSong, isBridging } = player;
 
 /** 切换到下一种播放模式，返回新模式 */
 export function cycleMode() {
@@ -61,7 +61,7 @@ export async function startShuffleAll({ onReady } = {}) {
  * 点的是某首歌、播放/上一首/下一首按钮、底部播放栏或输入框，就交给它们自己处理，这里不管。
  * 点大屏播放页的封面、空白处也会开始播放
  */
-const SELF_HANDLED = '[data-action="play"], [data-action="toggle"], [data-action="prev"], [data-action="next"], #player-bar, input, label';
+const SELF_HANDLED = '[data-action="play"], [data-action="jump"],[data-action="toggle"], [data-action="prev"], [data-action="next"], #player-bar, input, label';
 function startOnFirstTap() {
   const handler = (e) => {
     document.removeEventListener('click', handler, true);

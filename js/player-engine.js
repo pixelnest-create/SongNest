@@ -110,6 +110,27 @@ export function createPlayer({
     return load(true);
   }
 
+  /** 按播放顺序排好的队列，给「播放列表」抽屉显示用。index 是当前这首的位置（从 0 开始） */
+  function getQueue() {
+    return { songs: queue.list(), index: queue.position - 1 };
+  }
+
+  /**
+   * 在播放列表里点了第 index 首（播放顺序里的位置，从 0 开始）。
+   * 点的就是正在放的这首：没在播就接着播，不从头开始。
+   * 必须在点击事件里直接调用（iOS 要求播放由用户操作触发）。
+   */
+  function jumpTo(index) {
+    if (!queue.current()) return;
+    if (index === queue.position - 1) {
+      if (!getState().playing) play();
+      return;
+    }
+    unlock();
+    if (!queue.jumpTo(index)) return;
+    return load(true);
+  }
+
   /** 播放（已经在播就什么都不做）。锁屏界面的「播放」按钮也用这个 */
   function play() {
     if (!queue.current()) return;
@@ -737,7 +758,7 @@ export function createPlayer({
   }
 
   return {
-    getState, playQueue, play, pause, toggle, next, prev, seek, setMode,
+    getState, getQueue, jumpTo, playQueue, play, pause, toggle, next, prev, seek, setMode,
     startShuffled, refreshSong, removeSong, isBridging,
     get unlocked() { return unlocked; },
   };

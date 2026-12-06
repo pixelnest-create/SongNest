@@ -653,3 +653,27 @@ test('v15：循环放静音时，界面不跟着一圈圈刷新', async (t) => {
   for (let i = 0; i < 20; i++) env.audio.fire('seeked');
   assert.equal(env.changes, before);
 });
+
+test('v18 播放列表：点另一首就换歌播放；点正在放的那首不会从头开始', async (t) => {
+  const env = setup(t);
+  const { player, audio } = env;
+  await startPlaying(env, 0);
+  assert.deepEqual(player.getQueue().songs.map((s) => s.id), ['a', 'b', 'c']);
+  assert.equal(player.getQueue().index, 0);
+
+  audio.at(30);
+  player.jumpTo(0);
+  assert.equal(audio.currentTime, 30, '正在放的这首：不重新开始');
+
+  player.pause();
+  player.jumpTo(0);
+  assert.equal(audio.paused, false, '暂停着点它：接着放');
+
+  player.jumpTo(2);
+  await flush();
+  audio.ready();
+  await flush();
+  assert.equal(player.getState().song.id, 'c');
+  assert.equal(player.getState().playing, true);
+  assert.equal(player.getQueue().index, 2);
+});
