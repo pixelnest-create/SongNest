@@ -8,7 +8,7 @@
 //   2. 对外接口     —— 播放、暂停、上一首、下一首……
 //   3. 装歌         —— 从数据库读出音频交给 <audio>，以及提前读好下一首
 //   4. 静音桥       —— 锁屏换歌时让声音不断（v10、v11）
-//   5. 自动补救     —— <audio> 卡住、歌曲失效时的所有补救办法都集中在这里（v4、v12、v15）
+//   5. 自动补救     —— <audio> 卡住、歌曲失效、锁屏暂停后继续没声音的所有办法都集中在这里（v4、v12、v15、v17）
 //   6. <audio> 事件 —— 所有监听都在这一段
 import { createQueue } from './play-queue.js';
 
@@ -21,6 +21,7 @@ const LOAD_MAX_MS = 30000;            // 歌曲读不出来时，最多反复试
 const RETRY_MIN_MS = 500;             // 每次重试之间等多久：从这里开始，每次翻倍
 const REREAD_GAP = 5;                 // 重新读过的歌，正常放过这么多秒，就算真的好了
 const RETRY_MAX_MS = 30000;           // 提前读下一首失败时，最长隔多久再试
+const HOLD_MAX_MS = 10 * 60 * 1000;   // 锁屏暂停时，最多用静音撑多久（见第 5 段 E）
 
 // 记进「播放记录」的 <audio> 事件（timeupdate 太频繁，不记）
 const EVENT_NAMES = {
@@ -58,6 +59,7 @@ export function createPlayer({
   let prefetching = null; // 正在提前读的那首的 id（避免重复读）
   let prefetchFailed = null; // 提前读失败了：{ id, wait, retryAt }，到时间才再试，免得一直读数据库费电
   let silenceURL = null;
+  let hold = null;       // 锁屏时按了暂停，正用静音撑着：{ time: 停在第几秒, since }（见第 5 段 E）
 
   /** <audio> 里装的正是当前这首歌（不是静音、不是空的） */
   function holdsSong() {
@@ -77,7 +79,7 @@ export function createPlayer({
     return {
       song,
       // 读取新歌期间，按「用户想不想播放」显示，避免播放按钮闪一下
-      playing: Boolean(song) && (loading ? loading.wantPlay : !audio.paused),
+      playing: Boolean(song) && (loading ? loading.wantPlay : !audio.paused && !hold),
       // 只有 <audio> 里装的正是当前这首歌时，才用它的进度和时长（等待期间可能在播静音）
       // 「待跳转位置」只在音频还没加载时显示；音频已经能用了，就以它的真实进度为准
       currentTime: !song ? 0
@@ -118,6 +120,10 @@ export function createPlayer({
       changed();
       return;
     }
+    if (hold) { // 锁屏暂停后继续（见第 5 段 E）
+      resumeFromHold();
+      return;
+    }
     if (!holdsSong()) { // 上次没读出来（见 giveUp）：重新读一次
       load(true, pendingSeek);
       return;
@@ -131,8 +137,12 @@ export function createPlayer({
 
   /** 暂停 */
   function pause() {
-    if (!queue.current()) return;
+    if (!queue.current() || hold) return;
     stopBridge();
+    if (!isVisible() && !loading && isPlayingSong()) {
+      startHold();
+      return;
+    }
     if (loading) {
       loading.wantPlay = false;
       audio.pause(); // 可能正用静音撑着，也要停下，不然一直费电
@@ -189,6 +199,13 @@ export function createPlayer({
   /** 跳到第 seconds 秒 */
   function seek(seconds) {
     if (!queue.current() || !Number.isFinite(seconds)) return;
+    if (hold) {
+      // 正用静音撑着：<audio> 里是静音，只记下新位置，继续时从这里开始
+      hold.time = seconds;
+      pendingSeek = seconds;
+      changed();
+      return;
+    }
     if (audio.readyState >= 1) {
       pendingSeek = null;
       audio.currentTime = seconds;
@@ -267,6 +284,7 @@ export function createPlayer({
   /** 读取当前歌曲的音频文件，autoplay 为 true 就读完后播放。startAt：从第几秒开始 */
   async function load(autoplay, startAt = null) {
     const job = { wantPlay: autoplay };
+    hold = null; // 换歌了，不再撑着
     loading = job;
     pendingSeek = startAt;
     const song = queue.current();
@@ -339,6 +357,7 @@ export function createPlayer({
 
   /** 停下并清空 <audio> */
   function unloadAudio() {
+    hold = null;
     audio.pause();
     audio.removeAttribute('src');
     audio.load();
@@ -489,6 +508,7 @@ export function createPlayer({
   //   B. 按继续后 1.5 秒进度不动 → 暂停再播放一次（亮屏锁屏都做，v12）；锁屏时还不动 → D
   //   C. 看门狗：播放中 3 秒不动  → 暂停再播放 → 重新装歌 → 还不行就停下（只在亮屏时）
   //   D. <audio> 报告出错         → 从数据库重新读一次这首歌，接着原来的位置放（亮屏锁屏都做，v15）
+  //   E. 锁屏时按暂停             → 不真的停，改放静音撑着，继续时换回这首歌（只在锁屏时，v17）
   // 锁屏时 A、C 不重新装歌：iPhone 锁屏时可能不允许，装了反而彻底没声音（v5 修过的问题）。
   // D 是确定歌已经放不出来了才做，所以锁屏也试。
 
@@ -587,6 +607,43 @@ export function createPlayer({
     }
   }, 1000);
 
+  // ---------- E. 锁屏时暂停：用静音撑着（v17） ----------
+  // iPhone 的已知问题（WebKit bug 243258）：主屏幕 App 在锁屏时暂停超过几秒，网页就被挂起了，
+  // 之后在锁屏按「继续」，<audio> 说自己在播放，其实没声音、进度不动，要打开 App 才响。
+  // 自动补救 B、D 都救不回来（播放记录证实过）。但锁屏换歌一直没问题，因为中间一直有东西在出声。
+  // 所以锁屏时按暂停：不真的停，而是换成循环放静音，记下停在第几秒；按继续时再换回这首歌、跳回原处。
+  // 打开 App 或撑了 HOLD_MAX_MS 还没继续，就改成真正的暂停（省电）。
+
+  function startHold() {
+    const time = audio.currentTime || 0;
+    hold = { time, since: Date.now() };
+    pendingSeek = time;
+    log('锁屏暂停：用静音撑着', `${time.toFixed(1)}s`);
+    playSilence();
+    changed();
+  }
+
+  function resumeFromHold() {
+    const { time } = hold;
+    hold = null;
+    log('锁屏继续：换回这首歌', `${time.toFixed(1)}s`);
+    reloadAt(time);
+    watchResume();
+  }
+
+  /** 撑着期间（静音的 timeupdate 里）检查：打开了 App 或撑太久，就改成真正的暂停 */
+  function checkHold() {
+    const tooLong = Date.now() - hold.since > HOLD_MAX_MS;
+    if (!isVisible() && !tooLong) return;
+    const { time } = hold;
+    hold = null;
+    log('改成真正的暂停', tooLong ? '撑太久了' : '打开了 App');
+    pendingSeek = time > 0 ? time : null;
+    audio.src = songURL; // 装回这首歌，但不播放；用户按播放时从原处开始
+    audio.loop = queue.mode === 'one';
+    changed();
+  }
+
   // ================= 6. <audio> 事件 =================
 
   for (const [type, name] of Object.entries(EVENT_NAMES)) {
@@ -622,6 +679,10 @@ export function createPlayer({
   });
 
   audio.addEventListener('timeupdate', () => {
+    if (hold) {
+      checkHold();
+      return;
+    }
     applyPendingSeek();
     if (reread && isPlayingSong() && Math.abs(audio.currentTime - reread.time) >= REREAD_GAP) reread = null;
     emit('player:time', getState());

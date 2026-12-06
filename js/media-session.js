@@ -13,7 +13,9 @@ export const actions = {
   // 锁屏界面显示成「暂停」、歌却在响时（比如换歌那几秒，它以为「静音桥」才是正在播放的那个），
   // 用户按的「播放」其实是想暂停正在响的歌。锁屏显示正确时，歌在响它只会给「暂停」按钮，不会走到这里
   play: () => (getState().playing ? pause() : play()),
-  pause: () => pause(),
+  // 反过来也一样：锁屏暂停后我们用静音撑着（见 player-engine.js 第 5 段 E），
+  // 锁屏界面可能显示成「在播放」，这时按的「暂停」其实是想继续
+  pause: () => (getState().playing ? pause() : play()),
   stop: () => pause(),
   previoustrack: () => prev(),
   nexttrack: () => next(),

@@ -254,6 +254,99 @@ test('静音桥：下一首 30 秒还没响就放弃（免得一直放静音费�
   assert.equal(env.player.isBridging(), false);
 });
 
+test('v17：锁屏时按暂停 → 不真的停，放静音撑着；按继续 → 换回这首歌，从原处接着放', async (t) => {
+  const env = setup(t);
+  await startPlaying(env);
+  const songURL = env.audio.src;
+  env.audio.at(30);
+  env.visible = false;
+  env.player.pause();
+  assert.equal(env.player.getState().playing, false, '界面显示暂停');
+  assert.equal(env.player.getState().currentTime, 30, '进度停在 30 秒');
+  assert.equal(env.audio.paused, false, '<audio> 还在出声（静音），网页不会被挂起');
+  assert.notEqual(env.audio.src, songURL, '放的是静音，不是歌');
+
+  env.tick(20_000);
+  env.audio.at(0.5); // 静音的 timeupdate
+  assert.equal(env.player.getState().playing, false, '锁屏时一直撑着');
+
+  env.player.play();
+  assert.equal(env.audio.src, songURL, '换回了这首歌');
+  assert.equal(env.audio.paused, false);
+  env.audio.ready();
+  assert.equal(env.audio.currentTime, 30, '从 30 秒接着放');
+  assert.equal(env.player.getState().playing, true);
+  assert.deepEqual(env.reads, ['a', 'b'], '不用重新读数据库');
+});
+
+test('v17：锁屏暂停撑着期间拖进度 → 继续时从新位置放', async (t) => {
+  const env = setup(t);
+  await startPlaying(env);
+  env.audio.at(30);
+  env.visible = false;
+  env.player.pause();
+  env.player.seek(90);
+  assert.equal(env.player.getState().currentTime, 90);
+  env.player.play();
+  env.audio.ready();
+  assert.equal(env.audio.currentTime, 90);
+});
+
+test('v17：锁屏暂停后打开 App → 改成真正的暂停，按播放从原处接着放', async (t) => {
+  const env = setup(t);
+  await startPlaying(env);
+  const songURL = env.audio.src;
+  env.audio.at(30);
+  env.visible = false;
+  env.player.pause();
+  env.visible = true;
+  env.audio.at(0.3); // 静音的 timeupdate
+  assert.equal(env.audio.paused, true, '真的停了，不再放静音');
+  assert.equal(env.audio.src, songURL);
+  assert.equal(env.player.getState().playing, false);
+  env.audio.ready();
+  env.player.play();
+  assert.equal(env.audio.currentTime, 30);
+  assert.equal(env.audio.paused, false);
+});
+
+test('v17：锁屏暂停撑了 10 分钟还没继续 → 改成真正的暂停（省电）', async (t) => {
+  const env = setup(t);
+  await startPlaying(env);
+  env.audio.at(30);
+  env.visible = false;
+  env.player.pause();
+  env.tick(9 * 60_000);
+  env.audio.at(0.2);
+  assert.equal(env.audio.paused, false, '9 分钟时还撑着');
+  env.tick(2 * 60_000);
+  env.audio.at(0.4);
+  assert.equal(env.audio.paused, true);
+  assert.equal(env.player.getState().currentTime, 30);
+});
+
+test('v17：亮屏时按暂停照旧真的停', async (t) => {
+  const env = setup(t);
+  await startPlaying(env);
+  env.audio.at(30);
+  env.player.pause();
+  assert.equal(env.audio.paused, true);
+});
+
+test('v17：锁屏暂停撑着期间按下一首 → 直接放下一首', async (t) => {
+  const env = setup(t);
+  await startPlaying(env);
+  env.audio.at(30);
+  env.visible = false;
+  env.player.pause();
+  env.player.next();
+  await flush();
+  env.audio.ready();
+  assert.equal(env.player.getState().song.id, 'b');
+  assert.equal(env.player.getState().playing, true);
+  assert.equal(env.audio.currentTime, 0);
+});
+
 test('v12：锁屏时按继续，1.5 秒后进度没动 → 自动暂停再播放一次', async (t) => {
   const env = setup(t);
   await startPlaying(env);
